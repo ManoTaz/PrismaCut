@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://editor-de-cortes.local/schemas/project.schema.json",
+  "title": "EditorDeCortesProject",
+  "type": "object",
+  "required": ["version", "name", "sequence", "assets"],
+  "properties": {
+    "version": { "type": "string", "const": "1.0.0" },
+    "name": { "type": "string" },
+    "assets": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/MediaAsset" }
+    },
+    "sequence": { "$ref": "#/$defs/Sequence" },
+    "compositions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Sequence" }
+    }
+  },
+  "$defs": {
+    "MediaAsset": {
+      "type": "object",
+      "required": ["id", "type", "file_path", "duration_frames"],
+      "properties": {
+        "id": { "type": "string" },
+        "type": { "type": "string", "enum": ["video", "audio", "image", "composition"] },
+        "file_path": { "type": "string" },
+        "proxy_path": { "type": ["string", "null"] },
+        "composition_id": { "type": ["string", "null"] },
+        "width": { "type": ["integer", "null"] },
+        "height": { "type": ["integer", "null"] },
+        "fps_num": { "type": ["integer", "null"] },
+        "fps_den": { "type": ["integer", "null"] },
+        "sample_rate": { "type": ["integer", "null"] },
+        "channels": { "type": ["integer", "null"] },
+        "duration_frames": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "Sequence": {
+      "type": "object",
+      "required": ["name", "timebase", "ntsc", "width", "height", "video_tracks", "audio_tracks"],
+      "properties": {
+        "name": { "type": "string" },
+        "timebase": { "type": "integer", "minimum": 1 },
+        "ntsc": { "type": "boolean" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "video_tracks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Track" }
+        },
+        "audio_tracks": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Track" }
+        }
+      }
+    },
+    "Track": {
+      "type": "object",
+      "required": ["id", "index", "clips"],
+      "properties": {
+        "id": { "type": "string" },
+        "index": { "type": "integer", "minimum": 0 },
+        "name": { "type": "string" },
+        "volume_db": { "type": "number", "default": 0.0 },
+        "muted": { "type": "boolean", "default": false },
+        "solo": { "type": "boolean", "default": false },
+        "locked": { "type": "boolean", "default": false },
+        "height": { "type": "number", "default": 58.0 },
+        "clips": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Clip" }
+        }
+      }
+    },
+    "Clip": {
+      "type": "object",
+      "required": ["id", "asset_id", "start_frame", "end_frame", "in_frame", "out_frame"],
+      "properties": {
+        "id": { "type": "string" },
+        "asset_id": { "type": "string" },
+        "start_frame": { "type": "integer", "minimum": 0 },
+        "end_frame": { "type": "integer", "minimum": 1 },
+        "in_frame": { "type": "integer", "minimum": 0 },
+        "out_frame": { "type": "integer", "minimum": 1 },
+        "volume_db": { "type": "number", "default": 0.0 },
+        "disabled": { "type": "boolean", "default": false },
+        "linked_clip_id": { "type": ["string", "null"] },
+        "link_group_id": { "type": ["string", "null"] },
+        "is_multicam": { "type": "boolean", "default": false },
+        "active_camera_track_index": { "type": ["integer", "null"] },
+        "label_color": { "type": ["string", "null"] },
+        "scale": { "type": "number", "default": 1.0 },
+        "pos_x": { "type": "number", "default": 0.0 },
+        "pos_y": { "type": "number", "default": 0.0 },
+        "rotation_deg": { "type": "number", "default": 0.0 },
+        "markers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "source_frame", "title"],
+            "properties": {
+              "id": { "type": "string" },
+              "source_frame": { "type": "integer", "minimum": 0 },
+              "title": { "type": "string" },
+              "description": { "type": "string", "default": "" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

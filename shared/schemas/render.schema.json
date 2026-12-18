@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://editor-de-cortes.local/schemas/render.schema.json",
+  "title": "EditorDeCortesRender",
+  "$defs": {
+    "RenderFormat": {
+      "type": "string",
+      "enum": ["mp4", "mp3", "wav"]
+    },
+    "RenderRangeMode": {
+      "type": "string",
+      "enum": ["entire", "range"]
+    },
+    "RenderSettings": {
+      "type": "object",
+      "required": ["format", "output_path"],
+      "properties": {
+        "format": { "$ref": "#/$defs/RenderFormat" },
+        "output_path": { "type": "string", "minLength": 1 },
+        "range_mode": {
+          "$ref": "#/$defs/RenderRangeMode",
+          "default": "entire"
+        },
+        "range_in_frame": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "default": null
+        },
+        "range_out_frame": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "default": null
+        },
+        "video_bitrate_kbps": {
+          "type": ["integer", "null"],
+          "minimum": 200,
+          "maximum": 100000,
+          "default": 8000
+        },
+        "audio_bitrate_kbps": {
+          "type": ["integer", "null"],
+          "minimum": 32,
+          "maximum": 512,
+          "default": 192
+        },
+        "fps": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "maximum": 240,
+          "default": null
+        },
+        "sample_rate": {
+          "type": "integer",
+          "enum": [44100, 48000],
+          "default": 48000
+        },
+        "sequence_id": {
+          "type": ["string", "null"],
+          "default": null
+        },
+        "job_id": {
+          "type": ["string", "null"],
+          "default": null
+        }
+      }
+    },
+    "RenderResult": {
+      "type": "object",
+      "required": [
+        "job_id",
+        "output_path",
+        "format",
+        "duration_sec",
+        "duration_frames"
+      ],
+      "properties": {
+        "job_id": { "type": "string" },
+        "output_path": { "type": "string" },
+        "format": { "$ref": "#/$defs/RenderFormat" },
+        "duration_sec": { "type": "number", "minimum": 0 },
+        "duration_frames": { "type": "integer", "minimum": 1 },
+        "video_bitrate_kbps": { "type": ["integer", "null"] },
+        "audio_bitrate_kbps": { "type": ["integer", "null"] },
+        "fps": { "type": ["number", "null"] }
+      }
+    },
+    "RenderProgress": {
+      "type": "object",
+      "required": [
+        "job_id",
+        "progress",
+        "current_time_sec",
+        "total_time_sec",
+        "status"
+      ],
+      "properties": {
+        "job_id": { "type": "string" },
+        "progress": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "current_time_sec": { "type": "number", "minimum": 0.0 },
+        "total_time_sec": { "type": "number", "minimum": 0.0 },
+        "status": { "type": "string" }
+      }
+    }
+  }
+}

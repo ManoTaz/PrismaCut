@@ -1,0 +1,24 @@
+[project]
+name = "editor-de-cortes-backend"
+version = "0.1.0"
+description = "Motor de análise de áudio, processamento FFmpeg e exportação XML para Adobe Premiere."
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26.0",
+    "pydantic>=2.6.0",
+    "onnxruntime>=1.17.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.4.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
