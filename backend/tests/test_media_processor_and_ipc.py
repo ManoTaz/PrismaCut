@@ -84,3 +84,57 @@ def test_ipc_dispatch_ping_and_unknown_method() -> None:
     resp_err = dispatch_request(json.dumps({"id": 2, "method": "invalid.cmd"}))
     assert resp_err["id"] == 2
     assert resp_err["error"]["code"] == -32601
+
+
+def test_generate_proxy_atomic_and_replaces_zero_byte_cache(tmp_path: Path, monkeypatch) -> None:
+    from media_processor import proxy as proxy_mod
+
+    src = tmp_path / "heavy_clip.mp4"
+    src.write_bytes(b"fake-video")
+    out_dir = tmp_path / "proxies"
+    out_dir.mkdir()
+
+    # Simula um arquivo cacheado corrompido (0 bytes) de uma execução anterior
+    cached_name = proxy_mod._proxy_filename(src, 480)
+    corrupt_cached = out_dir / cached_name
+    corrupt_cached.write_bytes(b"")
+
+    captured_cmds: list[list[str]] = []
+
+    def fake_run_managed(cmd, **_kwargs):
+        cmd_list = [str(c) for c in cmd]
+        captured_cmds.append(cmd_list)
+        tmp_out = Path(cmd_list[-1])
+        assert tmp_out.name.startswith(".tmp_")
+        tmp_out.write_bytes(b"valid-proxy-data")
+        return None
+
+    monkeypatch.setattr(proxy_mod, "find_binary", lambda _name: "ffmpeg")
+    monkeypatch.setattr(proxy_mod, "run_managed", fake_run_managed)
+
+    result = proxy_mod.generate_proxy(src, out_dir, height=480)
+    assert result == corrupt_cached
+    assert result.read_bytes() == b"valid-proxy-data"
+    assert not (out_dir / f".tmp_{cached_name}").exists()
+    assert len(captured_cmds) == 1
+    assert "-threads" in captured_cmds[0]
+    assert "yuv420p" in captured_cmds[0]
+
+
+def test_proxy_cancel_handler_signals_active_job() -> None:
+    import main as main_mod
+
+    ctrl = main_mod._ProxyJobControl("proxy-test-1")
+    with main_mod._jobs_lock:
+        main_mod._proxy_jobs["proxy-test-1"] = ctrl
+
+    try:
+        resp = dispatch_request(
+            json.dumps({"id": 9, "method": "media.proxy_cancel", "params": {"job_id": "proxy-test-1"}})
+        )
+        assert resp["id"] == 9
+        assert resp["result"]["cancelled"] is True
+        assert ctrl.cancel_event.is_set()
+    finally:
+        with main_mod._jobs_lock:
+            main_mod._proxy_jobs.pop("proxy-test-1", None)

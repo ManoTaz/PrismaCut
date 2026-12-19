@@ -23,6 +23,7 @@ from media_processor import (
     generate_proxy,
     probe_media,
     render_timeline,
+    terminate_all_subprocesses,
 )
 from models import Project, RenderProgress, RenderSettings, frames_to_seconds
 from xml_exporter import export_premiere_xml
@@ -32,7 +33,36 @@ Handler = Callable[[dict[str, Any]], Any]
 _stdout_lock = threading.Lock()
 _jobs_lock = threading.Lock()
 _active_jobs: dict[str, RenderJobControl] = {}
+_proxy_jobs: dict[str, _ProxyJobControl] = {}
+_proxy_semaphore = threading.Semaphore(1)
 _worker_threads: set[threading.Thread] = set()
+
+
+class _ProxyJobControl:
+    def __init__(self, job_id: str) -> None:
+        self.job_id = job_id
+        self.cancel_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._proc: Any = None
+
+    def attach_process(self, proc: Any) -> None:
+        with self._proc_lock:
+            self._proc = proc
+        if self.cancel_event.is_set() and proc is not None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+        with self._proc_lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _handle_ping(_params: dict[str, Any]) -> dict[str, str]:
@@ -49,15 +79,46 @@ def _handle_media_probe(params: dict[str, Any]) -> dict[str, Any]:
     return asset.model_dump()
 
 
-def _handle_media_generate_proxy(params: dict[str, Any]) -> dict[str, str]:
+def _handle_media_generate_proxy(
+    params: dict[str, Any],
+    *,
+    job_control: _ProxyJobControl | None = None,
+) -> dict[str, str]:
+    job_id = params.get("job_id")
+    raw_dur = params.get("duration_sec")
+    duration_sec = float(raw_dur) if raw_dur is not None else None
+
+    def _emit_proxy_progress(pct: float) -> None:
+        if isinstance(job_id, str) and job_id:
+            _write_json_line(
+                {
+                    "method": "media.proxy_progress",
+                    "params": {"job_id": job_id, "progress": pct},
+                }
+            )
+
     proxy_path = generate_proxy(
         input_path=params["file_path"],
         output_dir=params["output_dir"],
         height=int(params.get("height", 480)),
         gop_size=int(params.get("gop_size", 15)),
         overwrite=bool(params.get("overwrite", False)),
+        duration_sec=duration_sec,
+        progress_callback=_emit_proxy_progress if isinstance(job_id, str) and job_id else None,
+        cancel_event=job_control.cancel_event if job_control is not None else None,
+        on_process_started=job_control.attach_process if job_control is not None else None,
     )
     return {"proxy_path": str(proxy_path)}
+
+
+def _handle_media_proxy_cancel(params: dict[str, Any]) -> dict[str, Any]:
+    job_id = str(params.get("job_id") or "")
+    with _jobs_lock:
+        target = _proxy_jobs.get(job_id)
+    if target is None:
+        return {"cancelled": False, "job_id": job_id}
+    target.cancel()
+    return {"cancelled": True, "job_id": job_id}
 
 
 def _handle_media_extract_thumbnail(params: dict[str, Any]) -> dict[str, str]:
@@ -247,6 +308,7 @@ HANDLERS: dict[str, Handler] = {
     "ping": _handle_ping,
     "media.probe": _handle_media_probe,
     "media.generate_proxy": _handle_media_generate_proxy,
+    "media.proxy_cancel": _handle_media_proxy_cancel,
     "media.extract_thumbnail": _handle_media_extract_thumbnail,
     "media.extract_filmstrip": _handle_media_extract_filmstrip,
     "media.render": _handle_media_render,
@@ -307,6 +369,29 @@ def _render_worker(
             _worker_threads.discard(threading.current_thread())
 
 
+def _proxy_worker(
+    request_id: Any,
+    params: dict[str, Any],
+    job_control: _ProxyJobControl,
+) -> None:
+    try:
+        with _proxy_semaphore:
+            result = _handle_media_generate_proxy(params, job_control=job_control)
+        _write_json_line({"id": request_id, "result": result})
+    except Exception as exc:  # noqa: BLE001
+        _write_json_line(
+            {
+                "id": request_id,
+                "error": {"code": -32000, "message": str(exc)},
+            }
+        )
+    finally:
+        with _jobs_lock:
+            if _proxy_jobs.get(job_control.job_id) is job_control:
+                _proxy_jobs.pop(job_control.job_id, None)
+            _worker_threads.discard(threading.current_thread())
+
+
 def main() -> None:
     """Loop principal JSON-RPC lendo linhas de stdin e respondendo em stdout."""
     try:
@@ -345,14 +430,35 @@ def main() -> None:
                 worker.start()
                 continue
 
+            if isinstance(payload, dict) and payload.get("method") == "media.generate_proxy":
+                request_id = payload.get("id")
+                params = dict(payload.get("params") or {})
+                job_id = str(params.get("job_id") or f"proxy-{uuid.uuid4().hex[:12]}")
+                params["job_id"] = job_id
+                proxy_control = _ProxyJobControl(job_id)
+                worker = threading.Thread(
+                    target=_proxy_worker,
+                    args=(request_id, params, proxy_control),
+                    daemon=True,
+                )
+                with _jobs_lock:
+                    _proxy_jobs[job_id] = proxy_control
+                    _worker_threads.add(worker)
+                worker.start()
+                continue
+
             response = dispatch_request(stripped)
             _write_json_line(response)
     finally:
         with _jobs_lock:
             active_snapshot = list(_active_jobs.values())
+            proxy_snapshot = list(_proxy_jobs.values())
             threads_snapshot = list(_worker_threads)
         for job in active_snapshot:
             job.cancel()
+        for pjob in proxy_snapshot:
+            pjob.cancel()
+        terminate_all_subprocesses()
         for thread in threads_snapshot:
             thread.join(timeout=5.0)
 

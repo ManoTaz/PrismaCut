@@ -990,6 +990,34 @@ class TimelineController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void updateAssetProxyPath(String assetId, String? newProxyPath) {
+    _project = Project(
+      version: _project.version,
+      name: _project.name,
+      assets: _project.assets
+          .map((a) => a.id == assetId
+              ? MediaAsset(
+                  id: a.id,
+                  type: a.type,
+                  filePath: a.filePath,
+                  proxyPath: newProxyPath,
+                  compositionId: a.compositionId,
+                  width: a.width,
+                  height: a.height,
+                  fpsNum: a.fpsNum,
+                  fpsDen: a.fpsDen,
+                  sampleRate: a.sampleRate,
+                  channels: a.channels,
+                  durationFrames: a.durationFrames,
+                )
+              : a)
+          .toList(),
+      sequence: _project.sequence,
+      compositions: _project.compositions,
+    );
+    notifyListeners();
+  }
+
   void removeAsset(String assetId) {
     _pushUndo();
     final updatedAssets = _project.assets.where((a) => a.id != assetId).toList();

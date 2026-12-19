@@ -1,11 +1,42 @@
 import 'dart:io';
 
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:flutter/material.dart';
 
 import '../../core/theme.dart';
 import '../../core/timecode.dart';
 import '../../models/project_models.dart';
 import '../widgets/panel_header.dart';
+
+class PendingMediaImport {
+  const PendingMediaImport({
+    required this.id,
+    required this.filePath,
+    required this.fileName,
+    required this.statusText,
+    this.progress,
+  });
+
+  final String id;
+  final String filePath;
+  final String fileName;
+  final String statusText;
+  final double? progress;
+
+  PendingMediaImport copyWith({
+    String? statusText,
+    double? progress,
+    bool clearProgress = false,
+  }) {
+    return PendingMediaImport(
+      id: id,
+      filePath: filePath,
+      fileName: fileName,
+      statusText: statusText ?? this.statusText,
+      progress: clearProgress ? null : (progress ?? this.progress),
+    );
+  }
+}
 
 enum _MediaSortMode {
   name('Nome'),
@@ -29,6 +60,11 @@ class MediaBinPanel extends StatefulWidget {
     required this.onRemoveAsset,
     required this.onRelocateAsset,
     this.onRemoveUnusedAssets,
+    this.pendingImports = const [],
+    this.onDropFiles,
+    this.onCancelImport,
+    this.proxyProgressByAssetId = const {},
+    this.onCancelAssetProxy,
     this.usageCounts = const {},
     this.width = 250,
     this.onMoveLeft,
@@ -46,6 +82,11 @@ class MediaBinPanel extends StatefulWidget {
   final ValueChanged<MediaAsset> onRemoveAsset;
   final ValueChanged<MediaAsset> onRelocateAsset;
   final VoidCallback? onRemoveUnusedAssets;
+  final List<PendingMediaImport> pendingImports;
+  final ValueChanged<List<String>>? onDropFiles;
+  final ValueChanged<PendingMediaImport>? onCancelImport;
+  final Map<String, double?> proxyProgressByAssetId;
+  final ValueChanged<String>? onCancelAssetProxy;
   final Map<String, int> usageCounts;
   final double width;
   final VoidCallback? onMoveLeft;
@@ -57,9 +98,27 @@ class MediaBinPanel extends StatefulWidget {
 }
 
 class _MediaBinPanelState extends State<MediaBinPanel> {
+  static const Set<String> _supportedExtensions = {
+    'mp4',
+    'mov',
+    'mkv',
+    'avi',
+    'webm',
+    'wav',
+    'mp3',
+    'aac',
+    'm4a',
+    'flac',
+    'png',
+    'jpg',
+    'jpeg',
+    'webp',
+  };
+
   String _searchQuery = '';
   MediaType? _typeFilter;
   _MediaSortMode _sortMode = _MediaSortMode.name;
+  bool _isDraggingFilesOver = false;
   final TextEditingController _searchCtrl = TextEditingController();
 
   @override
@@ -130,63 +189,151 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
                 : null,
           ),
           Expanded(
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final filtered = _filteredSortedAssets();
-                if (constraints.maxHeight < 240) {
-                  return CustomScrollView(
-                    slivers: [
-                      SliverToBoxAdapter(child: _buildActionBar()),
-                      const SliverToBoxAdapter(child: Divider(height: 1)),
-                      if (widget.assets.isEmpty)
-                        SliverToBoxAdapter(child: _buildEmptyAssetsMessage())
-                      else ...[
-                        SliverToBoxAdapter(child: _buildSearchField()),
-                        SliverToBoxAdapter(child: _buildFilterChips()),
-                        if (filtered.isEmpty)
-                          SliverToBoxAdapter(child: _buildNoMatchMessage())
-                        else
-                          SliverPadding(
-                            padding: const EdgeInsets.all(8),
-                            sliver: SliverList.separated(
-                              itemCount: filtered.length,
-                              separatorBuilder: (_, _) => const SizedBox(height: 4),
-                              itemBuilder: (context, index) => _buildAssetItem(filtered[index]),
-                            ),
-                          ),
-                      ],
-                    ],
-                  );
+            child: DropTarget(
+              onDragEntered: (_) {
+                if (!_isDraggingFilesOver && mounted) {
+                  setState(() => _isDraggingFilesOver = true);
                 }
+              },
+              onDragExited: (_) {
+                if (_isDraggingFilesOver && mounted) {
+                  setState(() => _isDraggingFilesOver = false);
+                }
+              },
+              onDragDone: (details) {
+                if (mounted) {
+                  setState(() => _isDraggingFilesOver = false);
+                }
+                final cb = widget.onDropFiles;
+                if (cb == null) return;
+                final paths = details.files
+                    .map((f) => f.path)
+                    .where((p) {
+                      if (p.isEmpty) return false;
+                      final dot = p.lastIndexOf('.');
+                      if (dot < 0 || dot == p.length - 1) return false;
+                      final ext = p.substring(dot + 1).toLowerCase();
+                      return _supportedExtensions.contains(ext);
+                    })
+                    .toList();
+                if (paths.isNotEmpty) {
+                  cb(paths);
+                }
+              },
+              child: Stack(
+                children: [
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final filtered = _filteredSortedAssets();
+                      final pending = widget.pendingImports;
+                      final hasAnyContent = widget.assets.isNotEmpty || pending.isNotEmpty;
+                      if (constraints.maxHeight < 240) {
+                        return CustomScrollView(
+                          slivers: [
+                            SliverToBoxAdapter(child: _buildActionBar()),
+                            const SliverToBoxAdapter(child: Divider(height: 1)),
+                            if (!hasAnyContent)
+                              SliverToBoxAdapter(child: _buildEmptyAssetsMessage())
+                            else ...[
+                              if (pending.isNotEmpty)
+                                SliverPadding(
+                                  padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+                                  sliver: SliverList.separated(
+                                    itemCount: pending.length,
+                                    separatorBuilder: (_, _) => const SizedBox(height: 4),
+                                    itemBuilder: (_, index) => _buildPendingItem(pending[index]),
+                                  ),
+                                ),
+                              if (widget.assets.isNotEmpty) ...[
+                                SliverToBoxAdapter(child: _buildSearchField()),
+                                SliverToBoxAdapter(child: _buildFilterChips()),
+                                if (filtered.isEmpty)
+                                  SliverToBoxAdapter(child: _buildNoMatchMessage())
+                                else
+                                  SliverPadding(
+                                    padding: const EdgeInsets.all(8),
+                                    sliver: SliverList.separated(
+                                      itemCount: filtered.length,
+                                      separatorBuilder: (_, _) => const SizedBox(height: 4),
+                                      itemBuilder: (context, index) => _buildAssetItem(filtered[index]),
+                                    ),
+                                  ),
+                              ],
+                            ],
+                          ],
+                        );
+                      }
 
-                return Column(
-                  children: [
-                    _buildActionBar(),
-                    const Divider(height: 1),
-                    Expanded(
-                      child: widget.assets.isEmpty
-                          ? Center(child: _buildEmptyAssetsMessage())
-                          : Column(
+                      return Column(
+                        children: [
+                          _buildActionBar(),
+                          const Divider(height: 1),
+                          Expanded(
+                            child: !hasAnyContent
+                                ? Center(child: _buildEmptyAssetsMessage())
+                                : Column(
+                                    children: [
+                                      if (widget.assets.isNotEmpty) ...[
+                                        _buildSearchField(),
+                                        _buildFilterChips(),
+                                      ],
+                                      Expanded(
+                                        child: (widget.assets.isNotEmpty &&
+                                                filtered.isEmpty &&
+                                                pending.isEmpty)
+                                            ? Center(child: _buildNoMatchMessage())
+                                            : ListView.separated(
+                                                padding: const EdgeInsets.all(8),
+                                                itemCount: pending.length + filtered.length,
+                                                separatorBuilder: (_, _) => const SizedBox(height: 4),
+                                                itemBuilder: (context, index) {
+                                                  if (index < pending.length) {
+                                                    return _buildPendingItem(pending[index]);
+                                                  }
+                                                  return _buildAssetItem(filtered[index - pending.length]);
+                                                },
+                                              ),
+                                      ),
+                                    ],
+                                  ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                  if (_isDraggingFilesOver)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: Container(
+                          margin: const EdgeInsets.all(6),
+                          decoration: BoxDecoration(
+                            color: EditorTheme.accent.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(6),
+                            border: Border.all(color: EditorTheme.accent, width: 1.5),
+                          ),
+                          child: const Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
                               children: [
-                                _buildSearchField(),
-                                _buildFilterChips(),
-                                Expanded(
-                                  child: filtered.isEmpty
-                                      ? Center(child: _buildNoMatchMessage())
-                                      : ListView.separated(
-                                          padding: const EdgeInsets.all(8),
-                                          itemCount: filtered.length,
-                                          separatorBuilder: (_, _) => const SizedBox(height: 4),
-                                          itemBuilder: (context, index) =>
-                                              _buildAssetItem(filtered[index]),
-                                        ),
+                                Icon(Icons.file_download_outlined, size: 28, color: EditorTheme.selection),
+                                SizedBox(height: 6),
+                                Text(
+                                  'Solte os arquivos para importar',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: EditorTheme.textPrimary,
+                                  ),
                                 ),
                               ],
                             ),
+                          ),
+                        ),
+                      ),
                     ),
-                  ],
-                );
-              },
+                ],
+              ),
             ),
           ),
         ],
@@ -498,6 +645,55 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
                     ],
                   ],
                 ),
+                if (widget.proxyProgressByAssetId.containsKey(asset.id)) ...[
+                  const SizedBox(height: 5),
+                  Row(
+                    children: [
+                      const SizedBox(
+                        width: 10,
+                        height: 10,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.6,
+                          color: EditorTheme.accent,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Expanded(
+                        child: Text(
+                          widget.proxyProgressByAssetId[asset.id] != null
+                              ? 'Proxy ${(widget.proxyProgressByAssetId[asset.id]! * 100).round()}%'
+                              : 'Proxy na fila...',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 9.5,
+                            color: EditorTheme.selection,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      if (widget.onCancelAssetProxy != null)
+                        InkWell(
+                          onTap: () => widget.onCancelAssetProxy!(asset.id),
+                          borderRadius: BorderRadius.circular(3),
+                          child: const Padding(
+                            padding: EdgeInsets.all(2),
+                            child: Icon(Icons.close, size: 12, color: EditorTheme.textSecondary),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 2),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(2),
+                    child: LinearProgressIndicator(
+                      value: widget.proxyProgressByAssetId[asset.id],
+                      minHeight: 2.5,
+                      color: EditorTheme.accent,
+                      backgroundColor: EditorTheme.borderStrong,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -577,6 +773,113 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
       child: GestureDetector(
         onDoubleTap: () => widget.onPreviewAsset(asset),
         child: itemCard,
+      ),
+    );
+  }
+
+  Widget _buildPendingItem(PendingMediaImport item) {
+    final pct = item.progress != null ? '${(item.progress! * 100).round()}%' : null;
+    return Opacity(
+      opacity: 0.65,
+      child: Tooltip(
+        message: 'Importando ${item.fileName} (${item.statusText})',
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
+          decoration: BoxDecoration(
+            color: EditorTheme.bgDark,
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: EditorTheme.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      value: item.progress,
+                      strokeWidth: 2,
+                      color: EditorTheme.accent,
+                      backgroundColor: EditorTheme.borderStrong,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          item.fileName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: EditorTheme.textSecondary,
+                          ),
+                        ),
+                        const SizedBox(height: 1),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                item.statusText,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  color: EditorTheme.textMuted,
+                                ),
+                              ),
+                            ),
+                            if (pct != null) ...[
+                              const SizedBox(width: 6),
+                              Text(
+                                pct,
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  fontFamily: 'monospace',
+                                  fontWeight: FontWeight.w600,
+                                  color: EditorTheme.selection,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (widget.onCancelImport != null)
+                    IconButton(
+                      tooltip: 'Cancelar importação',
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(minWidth: 22, minHeight: 22),
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(
+                        Icons.close,
+                        size: 14,
+                        color: EditorTheme.textSecondary,
+                      ),
+                      onPressed: () => widget.onCancelImport!(item),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(2),
+                child: LinearProgressIndicator(
+                  value: item.progress,
+                  minHeight: 3,
+                  color: EditorTheme.accent,
+                  backgroundColor: EditorTheme.borderStrong,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

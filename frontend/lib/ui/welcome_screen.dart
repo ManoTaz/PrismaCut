@@ -56,9 +56,12 @@ class _WelcomeScreenState extends State<WelcomeScreen> {
   void _createProject() {
     final rawName = _nameController.text.trim();
     final name = rawName.isEmpty ? 'Novo Projeto' : rawName;
+    final safeFolder = name.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
+    final folderName = safeFolder.isEmpty ? 'Novo Projeto' : safeFolder;
+    final sep = Platform.pathSeparator;
     final filePath = _selectedFolder == null
         ? null
-        : '$_selectedFolder${Platform.pathSeparator}$name.edc.json';
+        : '$_selectedFolder$sep$folderName$sep$folderName.edc.json';
     widget.onCreateProject(name, filePath);
   }
 

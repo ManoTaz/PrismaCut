@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+
 import '../models/project_models.dart';
 import '../models/render_models.dart';
 import '../state/timeline_controller.dart';
@@ -18,6 +20,11 @@ class BackendService {
   String generateRenderJobId() {
     _renderJobSeq++;
     return 'render-${DateTime.now().microsecondsSinceEpoch}-$_renderJobSeq';
+  }
+
+  String generateProxyJobId() {
+    _renderJobSeq++;
+    return 'proxy-${DateTime.now().microsecondsSinceEpoch}-$_renderJobSeq';
   }
 
   Future<void> ensureStarted() async {
@@ -103,14 +110,51 @@ class BackendService {
     return MediaAsset.fromJson(res);
   }
 
-  Future<String> generateProxy(String filePath, String outputDir, {int height = 480}) async {
+  Future<String> generateProxy(
+    String filePath,
+    String outputDir, {
+    int height = 480,
+    String? jobId,
+    double? durationSec,
+    ValueChanged<double>? onProgress,
+  }) async {
     await ensureStarted();
-    final res = await _client!.call('media.generate_proxy', {
-      'file_path': filePath,
-      'output_dir': outputDir,
-      'height': height,
-    });
-    return res['proxy_path'] as String;
+    final resolvedJobId = jobId ?? generateProxyJobId();
+    StreamSubscription<Map<String, dynamic>>? sub;
+    if (onProgress != null) {
+      sub = _client!.notifications.listen((msg) {
+        if (msg['method'] != 'media.proxy_progress') return;
+        final params = msg['params'];
+        if (params is! Map<String, dynamic>) return;
+        if (params['job_id'] != resolvedJobId) return;
+        final rawPct = params['progress'];
+        if (rawPct is num) {
+          onProgress(rawPct.toDouble().clamp(0.0, 1.0));
+        }
+      });
+    }
+    try {
+      final res = await _client!.call(
+        'media.generate_proxy',
+        {
+          'file_path': filePath,
+          'output_dir': outputDir,
+          'height': height,
+          'job_id': resolvedJobId,
+          if (durationSec != null && durationSec > 0) 'duration_sec': durationSec,
+        },
+        const Duration(minutes: 30),
+      );
+      return res['proxy_path'] as String;
+    } finally {
+      await sub?.cancel();
+    }
+  }
+
+  Future<bool> cancelProxy(String jobId) async {
+    if (!isConnected) return false;
+    final res = await _client!.call('media.proxy_cancel', {'job_id': jobId});
+    return res['cancelled'] == true;
   }
 
   Future<List<({double timeSec, String path})>> extractFilmstrip(
@@ -122,14 +166,18 @@ class BackendService {
     int maxFrames = 24,
   }) async {
     await ensureStarted();
-    final res = await _client!.call('media.extract_filmstrip', {
-      'file_path': filePath,
-      'output_dir': outputDir,
-      'duration_sec': durationSec,
-      'height': height,
-      'interval_sec': intervalSec,
-      'max_frames': maxFrames,
-    });
+    final res = await _client!.call(
+      'media.extract_filmstrip',
+      {
+        'file_path': filePath,
+        'output_dir': outputDir,
+        'duration_sec': durationSec,
+        'height': height,
+        'interval_sec': intervalSec,
+        'max_frames': maxFrames,
+      },
+      const Duration(minutes: 10),
+    );
     final raw = res['frames'] as List<dynamic>? ?? const [];
     return [
       for (final item in raw)
@@ -142,10 +190,14 @@ class BackendService {
 
   Future<WaveformPeaks> extractWaveform(String filePath, {int samplesPerBin = 256}) async {
     await ensureStarted();
-    final res = await _client!.call('audio.waveform', {
-      'file_path': filePath,
-      'samples_per_bin': samplesPerBin,
-    });
+    final res = await _client!.call(
+      'audio.waveform',
+      {
+        'file_path': filePath,
+        'samples_per_bin': samplesPerBin,
+      },
+      const Duration(minutes: 15),
+    );
     return WaveformPeaks.fromJson(res);
   }
 

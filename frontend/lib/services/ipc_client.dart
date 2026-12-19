@@ -158,6 +158,8 @@ class PythonIpcClient {
   }
 
   Future<void> dispose() async {
+    final proc = _process;
+    _process = null;
     await _stdoutSub?.cancel();
     _stdoutSub = null;
     await _stderrSub?.cancel();
@@ -171,7 +173,21 @@ class PythonIpcClient {
     if (!_notificationsController.isClosed) {
       await _notificationsController.close();
     }
-    _process?.kill();
-    _process = null;
+    if (proc != null) {
+      try {
+        await proc.stdin.close();
+      } catch (_) {}
+      final exited = await proc.exitCode
+          .then((_) => true)
+          .timeout(const Duration(milliseconds: 350), onTimeout: () => false);
+      if (!exited) {
+        if (Platform.isWindows) {
+          try {
+            await Process.run('taskkill', ['/PID', '${proc.pid}', '/T', '/F']);
+          } catch (_) {}
+        }
+        proc.kill();
+      }
+    }
   }
 }

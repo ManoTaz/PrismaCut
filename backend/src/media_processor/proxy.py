@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import hashlib
-import subprocess
+import os
+import threading
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from .ffmpeg_locator import find_binary
+from .process_guard import run_managed, run_managed_with_progress
+
+
+class ProxyCancelledError(RuntimeError):
+    """Erro lançado quando a geração de proxy é cancelada pelo usuário."""
 
 
 def _proxy_filename(input_path: Path, height: int) -> str:
@@ -20,6 +28,10 @@ def generate_proxy(
     height: int = 480,
     gop_size: int = 15,
     overwrite: bool = False,
+    duration_sec: float | None = None,
+    progress_callback: Callable[[float], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    on_process_started: Callable[[Any], None] | None = None,
 ) -> Path:
     """Gera um vídeo proxy leve e com GOP curto para scrubbing/aceleração/retrocesso rápidos."""
     src = Path(input_path)
@@ -30,17 +42,25 @@ def generate_proxy(
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / _proxy_filename(src, height)
 
-    if out_path.exists() and not overwrite:
+    if out_path.exists() and not overwrite and out_path.stat().st_size > 0:
         return out_path
 
+    tmp_path = out_dir / f".tmp_{out_path.name}"
+    tmp_path.unlink(missing_ok=True)
+
     ffmpeg_bin = find_binary("ffmpeg")
+    threads = max(2, min(4, (os.cpu_count() or 4) // 2))
     cmd = [
         ffmpeg_bin,
-        "-y" if overwrite else "-n",
+        "-y",
+        "-threads",
+        str(threads),
         "-i",
         str(src),
         "-vf",
-        f"scale=-2:{height}",
+        f"scale=-2:'min(ih,{height})'",
+        "-pix_fmt",
+        "yuv420p",
         "-c:v",
         "libx264",
         "-preset",
@@ -56,9 +76,50 @@ def generate_proxy(
         "-an",
         "-movflags",
         "+faststart",
-        str(out_path),
     ]
-    subprocess.run(cmd, capture_output=True, text=True, check=True)
+    use_progress = (
+        (progress_callback is not None and duration_sec is not None and duration_sec > 0.0)
+        or cancel_event is not None
+    )
+    if use_progress:
+        cmd.extend(["-progress", "pipe:1", "-nostats"])
+    cmd.append(str(tmp_path))
+
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProxyCancelledError("Geração de proxy cancelada.")
+        if use_progress:
+            last_pct = -0.02
+
+            def _on_line(line: str) -> None:
+                nonlocal last_pct
+                if progress_callback is None or duration_sec is None or duration_sec <= 0.0:
+                    return
+                if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                    raw_val = line.split("=", 1)[1].strip()
+                    if raw_val.isdigit():
+                        pct = min(0.99, max(0.0, (int(raw_val) / 1_000_000.0) / duration_sec))
+                        if pct - last_pct >= 0.02:
+                            last_pct = pct
+                            progress_callback(pct)
+
+            try:
+                run_managed_with_progress(
+                    cmd,
+                    line_callback=_on_line,
+                    cancel_event=cancel_event,
+                    on_process_started=on_process_started,
+                )
+            except InterruptedError as exc:
+                raise ProxyCancelledError("Geração de proxy cancelada.") from exc
+            if progress_callback is not None and duration_sec is not None and duration_sec > 0.0:
+                progress_callback(1.0)
+        else:
+            run_managed(cmd, capture_output=True, text=True, check=True)
+        tmp_path.replace(out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 
@@ -90,7 +151,7 @@ def extract_thumbnail(
         f"scale={width}:-2",
         str(dst),
     ]
-    subprocess.run(cmd, capture_output=True, text=True, check=True)
+    run_managed(cmd, capture_output=True, text=True, check=True)
     return dst
 
 
@@ -131,7 +192,7 @@ def extract_filmstrip(
             "6",
             pattern,
         ]
-        subprocess.run(cmd, capture_output=True, text=True, check=True)
+        run_managed(cmd, capture_output=True, text=True, check=True)
         existing = sorted(dst_dir.glob("thumb_*.jpg"))
 
     return [

@@ -15,6 +15,7 @@ import 'models/project_models.dart';
 import 'models/render_models.dart';
 import 'services/backend_service.dart';
 import 'services/preferences_service.dart';
+import 'services/update_service.dart';
 import 'state/shortcut_manager.dart' as app_shortcuts;
 import 'state/timeline_controller.dart';
 import 'ui/audio_meter/audio_meter_panel.dart';
@@ -27,6 +28,7 @@ import 'ui/render_dialog.dart';
 import 'ui/shortcuts_dialog.dart';
 import 'ui/silence/silence_panel.dart';
 import 'ui/silence_dialog.dart';
+import 'ui/update_dialog.dart';
 import 'ui/timeline/timeline_panel.dart';
 import 'ui/timeline/toolbar_panel.dart';
 import 'ui/welcome_screen.dart';
@@ -137,7 +139,12 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
       TimelineController(initialProject: widget.initialProject);
   final app_shortcuts.ShortcutManager _shortcuts = app_shortcuts.ShortcutManager();
   final BackendService _backend = BackendService();
+  final UpdateService _updateService = UpdateService();
+  AppReleaseInfo? _availableUpdate;
   bool _isImporting = false;
+  final List<PendingMediaImport> _pendingImports = [];
+  final Set<String> _cancelledImportIds = {};
+  final Map<String, ({String jobId, double? progress})> _activeProxyByAssetId = {};
   bool _isProcessing = false;
   String? _statusMessage;
   SilenceCutSettings? _lastSilenceSettings;
@@ -162,6 +169,43 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
     _restartAutoSaveTimer();
     _cleanupOldProxies();
     _hydrateProjectWaveforms();
+    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+      unawaited(_checkForUpdates(silent: true));
+    }
+  }
+
+  Future<void> _checkForUpdates({bool silent = false}) async {
+    try {
+      final info = await _updateService.checkForUpdate();
+      if (!mounted) return;
+      if (info != null) {
+        setState(() => _availableUpdate = info);
+        if (!silent) {
+          await _openUpdateDialog(info);
+        }
+      } else if (!silent) {
+        _showMessage('Você já está na versão mais recente (v${UpdateService.currentVersion}).');
+      }
+    } catch (e) {
+      if (!silent && mounted) {
+        _showMessage('Não foi possível verificar atualizações: $e');
+      }
+    }
+  }
+
+  Future<void> _openUpdateDialog(AppReleaseInfo info) async {
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => UpdateDialog(
+        release: info,
+        updateService: _updateService,
+        onInstallStarted: () async {
+          await _backend.dispose();
+          exit(0);
+        },
+      ),
+    );
   }
 
   void _updateLayout(LayoutConfig next, {bool persist = true}) {
@@ -217,8 +261,32 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
     }
   }
 
+  String _sanitizeFolderName(String raw) {
+    final cleaned = raw.replaceAll(RegExp(r'[<>:"/\\|?*]'), '_').trim();
+    return cleaned.isEmpty ? 'Novo Projeto' : cleaned;
+  }
+
+  String? get _projectRootDir =>
+      _projectFilePath == null ? null : File(_projectFilePath!).parent.path;
+
+  String get _proxyDirPath {
+    final root = _projectRootDir;
+    final sep = Platform.pathSeparator;
+    return root != null
+        ? '$root${sep}proxys'
+        : '${Directory.systemTemp.path}${sep}editor_cortes_proxies';
+  }
+
+  String get _cacheDirPath {
+    final root = _projectRootDir;
+    final sep = Platform.pathSeparator;
+    return root != null
+        ? '$root${sep}cache'
+        : '${Directory.systemTemp.path}${sep}editor_cortes_filmstrips';
+  }
+
   Future<void> _hydrateProjectWaveforms() async {
-    final filmstripDir = '${Directory.systemTemp.path}${Platform.pathSeparator}editor_cortes_filmstrips';
+    final filmstripDir = _cacheDirPath;
     final fps = TimecodeMath.effectiveFps(_controller.sequence.timebase, ntsc: _controller.sequence.ntsc);
 
     for (final asset in _controller.project.assets) {
@@ -233,8 +301,9 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
       }
       if (asset.type == MediaType.video && !_controller.filmstrips.containsKey(asset.id)) {
         try {
+          final hasProxy = asset.proxyPath != null && File(asset.proxyPath!).existsSync();
           final frames = await _backend.extractFilmstrip(
-            asset.filePath,
+            hasProxy ? asset.proxyPath! : asset.filePath,
             filmstripDir,
             durationSec: asset.durationFrames / fps,
           );
@@ -249,10 +318,26 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
     try {
       final sep = Platform.pathSeparator;
       final cutoff = DateTime.now().subtract(const Duration(days: 7));
+      // Limpa arquivos .tmp_* órfãos na pasta de proxies do projeto atual
+      final projectProxyDir = Directory(_proxyDirPath);
+      if (await projectProxyDir.exists()) {
+        await for (final entity in projectProxyDir.list()) {
+          final name = entity.path.split(RegExp(r'[\\/]')).last;
+          if (name.startsWith('.tmp_')) {
+            await entity.delete(recursive: true);
+          }
+        }
+      }
+      // Limpa apenas cache temporário global (projetos não salvos)
       for (final folderName in const ['editor_cortes_proxies', 'editor_cortes_filmstrips']) {
         final dir = Directory('${Directory.systemTemp.path}$sep$folderName');
         if (!await dir.exists()) continue;
         await for (final entity in dir.list()) {
+          final name = entity.path.split(RegExp(r'[\\/]')).last;
+          if (name.startsWith('.tmp_')) {
+            await entity.delete(recursive: true);
+            continue;
+          }
           final stat = await entity.stat();
           if (stat.modified.isBefore(cutoff)) {
             await entity.delete(recursive: true);
@@ -284,8 +369,9 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
 
   Future<void> _runAutoSave() async {
     final targetPath = _projectFilePath ??
-        '${Directory.systemTemp.path}${Platform.pathSeparator}${_controller.project.name}.autosave.edc.json';
+        '${Directory.systemTemp.path}${Platform.pathSeparator}${_sanitizeFolderName(_controller.project.name)}.autosave.edc.json';
     try {
+      await File(targetPath).parent.create(recursive: true);
       final jsonStr = const JsonEncoder.withIndent('  ').convert(_controller.project.toJson());
       await File(targetPath).writeAsString(jsonStr);
       final now = DateTime.now();
@@ -296,6 +382,89 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
       }
     } catch (_) {
       // Silencioso no auto-save para não interromper a edição
+    }
+  }
+
+  void _updatePendingImport(String id, {String? statusText, double? progress}) {
+    final idx = _pendingImports.indexWhere((p) => p.id == id);
+    if (idx < 0) return;
+    if (mounted) {
+      setState(() {
+        _pendingImports[idx] = _pendingImports[idx].copyWith(
+          statusText: statusText,
+          progress: progress,
+        );
+      });
+    }
+  }
+
+  void _removePendingImport(String id) {
+    if (mounted) {
+      setState(() => _pendingImports.removeWhere((p) => p.id == id));
+    } else {
+      _pendingImports.removeWhere((p) => p.id == id);
+    }
+  }
+
+  void _cancelPendingImport(PendingMediaImport item) {
+    _cancelledImportIds.add(item.id);
+    _removePendingImport(item.id);
+    _showMessage('Importação cancelada: ${item.fileName}');
+  }
+
+  Future<void> _cancelAssetProxy(String assetId) async {
+    final active = _activeProxyByAssetId[assetId];
+    if (active == null) return;
+    setState(() {
+      _activeProxyByAssetId.remove(assetId);
+    });
+    await _backend.cancelProxy(active.jobId);
+    _showMessage('Geração de proxy cancelada.');
+  }
+
+  Future<void> _startBackgroundProxy(
+    MediaAsset asset,
+    String filePath,
+    double durationSec,
+  ) async {
+    final jobId = _backend.generateProxyJobId();
+    if (mounted) {
+      setState(() {
+        _activeProxyByAssetId[asset.id] = (jobId: jobId, progress: null);
+      });
+    }
+    try {
+      final proxyPath = await _backend.generateProxy(
+        filePath,
+        _proxyDirPath,
+        jobId: jobId,
+        durationSec: durationSec,
+        onProgress: (p) {
+          if (!mounted || !_activeProxyByAssetId.containsKey(asset.id)) return;
+          setState(() {
+            _activeProxyByAssetId[asset.id] = (jobId: jobId, progress: p);
+          });
+        },
+      );
+      if (!mounted || !_activeProxyByAssetId.containsKey(asset.id)) return;
+      _controller.updateAssetProxyPath(asset.id, proxyPath);
+      _backend
+          .extractFilmstrip(
+            proxyPath,
+            _cacheDirPath,
+            durationSec: durationSec,
+          )
+          .then((frames) {
+        if (mounted) _controller.setFilmstrip(asset.id, frames);
+      }).catchError((_) {});
+    } catch (_) {
+      // Se cancelado ou falhar, mantém o arquivo original sem bloquear a edição.
+    } finally {
+      if (mounted) {
+        setState(() {
+          _activeProxyByAssetId.remove(asset.id);
+        });
+      }
     }
   }
 
@@ -310,68 +479,80 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
       ],
     );
     if (result == null || result.files.isEmpty) return;
+    final paths = result.files.map((f) => f.path).whereType<String>().toList();
+    await _importMediaPaths(paths);
+  }
+
+  Future<void> _importMediaPaths(List<String> rawPaths) async {
+    final paths = rawPaths.where((p) => p.isNotEmpty).toList();
+    if (paths.isEmpty) return;
+
+    final baseMicros = DateTime.now().microsecondsSinceEpoch;
+    final queued = <PendingMediaImport>[
+      for (var i = 0; i < paths.length; i++)
+        PendingMediaImport(
+          id: 'imp-$baseMicros-$i',
+          filePath: paths[i],
+          fileName: paths[i].split(RegExp(r'[\\/]')).last,
+          statusText: 'Na fila...',
+        ),
+    ];
 
     setState(() {
       _isImporting = true;
+      _pendingImports.addAll(queued);
       _statusMessage = 'Analisando mídias...';
     });
     try {
       final seq = _controller.sequence;
-      for (final file in result.files) {
-        final path = file.path;
-        if (path == null) continue;
-        final fileName = path.split(RegExp(r'[\\/]')).last;
-        if (mounted) setState(() => _statusMessage = 'Inspecionando $fileName...');
+      final fps = TimecodeMath.effectiveFps(seq.timebase, ntsc: seq.ntsc);
+      for (final item in queued) {
+        if (_cancelledImportIds.remove(item.id)) {
+          continue;
+        }
+        final path = item.filePath;
+        final fileName = item.fileName;
+        try {
+          if (mounted) setState(() => _statusMessage = 'Inspecionando $fileName...');
+          _updatePendingImport(item.id, statusText: 'Inspecionando...', progress: 0.20);
 
-        var asset = await _backend.probeMedia(
-          path,
-          sequenceTimebase: seq.timebase,
-          sequenceNtsc: seq.ntsc,
-        );
-
-        WaveformPeaks? waveform;
-        if (asset.type == MediaType.video) {
-          if (mounted) setState(() => _statusMessage = 'Gerando proxy de $fileName...');
-          final proxyDir = '${Directory.systemTemp.path}${Platform.pathSeparator}editor_cortes_proxies';
-          final proxyPath = await _backend.generateProxy(path, proxyDir);
-          asset = MediaAsset(
-            id: asset.id,
-            type: asset.type,
-            filePath: asset.filePath,
-            proxyPath: proxyPath,
-            width: asset.width,
-            height: asset.height,
-            fpsNum: asset.fpsNum,
-            fpsDen: asset.fpsDen,
-            sampleRate: asset.sampleRate,
-            channels: asset.channels,
-            durationFrames: asset.durationFrames,
+          final asset = await _backend.probeMedia(
+            path,
+            sequenceTimebase: seq.timebase,
+            sequenceNtsc: seq.ntsc,
           );
-        }
+          if (_cancelledImportIds.remove(item.id)) {
+            continue;
+          }
 
-        if (asset.type == MediaType.audio || (asset.channels ?? 0) > 0) {
-          if (mounted) setState(() => _statusMessage = 'Extraindo áudio de $fileName...');
-          waveform = await _backend.extractWaveform(path);
-        }
+          WaveformPeaks? waveform;
+          if (asset.type == MediaType.audio || (asset.channels ?? 0) > 0) {
+            if (mounted) setState(() => _statusMessage = 'Extraindo áudio de $fileName...');
+            _updatePendingImport(item.id, statusText: 'Extraindo áudio...', progress: 0.70);
+            waveform = await _backend.extractWaveform(path);
+          }
+          if (_cancelledImportIds.remove(item.id)) {
+            continue;
+          }
 
-        _controller.registerAsset(asset, waveform: waveform);
-        if (asset.type == MediaType.video) {
-          final filmstripDir = '${Directory.systemTemp.path}${Platform.pathSeparator}editor_cortes_filmstrips';
-          final fps = TimecodeMath.effectiveFps(seq.timebase, ntsc: seq.ntsc);
-          _backend
-              .extractFilmstrip(path, filmstripDir, durationSec: asset.durationFrames / fps)
-              .then((frames) {
-            if (mounted) _controller.setFilmstrip(asset.id, frames);
-          }).catchError((_) {});
+          _updatePendingImport(item.id, statusText: 'Adicionando...', progress: 1.0);
+          _controller.registerAsset(asset, waveform: waveform);
+          _controller.addAssetToTimeline(asset, startFrame: _controller.sequence.durationFrames);
+
+          if (asset.type == MediaType.video) {
+            final durationSec = asset.durationFrames / fps;
+            unawaited(_startBackgroundProxy(asset, path, durationSec));
+          }
+        } finally {
+          _removePendingImport(item.id);
         }
-        _controller.addAssetToTimeline(asset, startFrame: _controller.sequence.durationFrames);
       }
     } catch (e) {
       _showMessage('Erro ao importar mídia: $e');
     } finally {
       if (mounted) {
         setState(() {
-          _isImporting = false;
+          _isImporting = _pendingImports.isNotEmpty;
           _statusMessage = null;
         });
       }
@@ -672,15 +853,43 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
   }
 
   Future<void> _saveProject({bool forceSaveAs = false}) async {
+    final sep = Platform.pathSeparator;
     String? outPath = forceSaveAs ? null : _projectFilePath;
-    outPath ??= await FilePicker.platform.saveFile(
-      dialogTitle: 'Salvar Projeto na Pasta Desejada',
-      fileName: '${_controller.project.name}.edc.json',
-      allowedExtensions: ['json', 'edc'],
-      type: FileType.custom,
-    );
-    if (outPath == null) return;
+    if (outPath == null) {
+      final baseDir = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: 'Selecionar Pasta para Salvar o Projeto',
+      );
+      if (baseDir == null) return;
+      final folderName = _sanitizeFolderName(_controller.project.name);
+      final projectDir = '$baseDir$sep$folderName';
+      outPath = '$projectDir$sep$folderName.edc.json';
+    }
     try {
+      final projectDir = File(outPath).parent.path;
+      final proxyDir = Directory('$projectDir${sep}proxys');
+      final cacheDir = Directory('$projectDir${sep}cache');
+      await proxyDir.create(recursive: true);
+      await cacheDir.create(recursive: true);
+
+      // Migra eventuais proxies temporários para a pasta proxys/ do projeto
+      for (final asset in _controller.project.assets) {
+        final oldProxy = asset.proxyPath;
+        if (oldProxy == null || oldProxy.isEmpty) continue;
+        final oldFile = File(oldProxy);
+        if (!await oldFile.exists()) continue;
+        final fileName = oldProxy.split(RegExp(r'[\\/]')).last;
+        final targetProxyPath = '${proxyDir.path}$sep$fileName';
+        if (oldFile.path != targetProxyPath) {
+          try {
+            await oldFile.copy(targetProxyPath);
+            if (oldProxy.contains('editor_cortes_proxies')) {
+              await oldFile.delete();
+            }
+            _controller.updateAssetProxyPath(asset.id, targetProxyPath);
+          } catch (_) {}
+        }
+      }
+
       final jsonStr = const JsonEncoder.withIndent('  ').convert(_controller.project.toJson());
       await File(outPath).writeAsString(jsonStr);
       await PreferencesService.addRecentProject(_controller.project.name, outPath);
@@ -693,7 +902,7 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
         _hasUnsavedChanges = false;
         _lastSavedTime = '$hh:$mm';
       });
-      _showMessage('Projeto salvo em: $outPath');
+      _showMessage('Projeto salvo em: $projectDir');
     } catch (e) {
       _showMessage('Erro ao salvar projeto: $e');
     }
@@ -1296,6 +1505,8 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
                     final secs = int.tryParse(val.split('_').last) ?? 120;
                     setState(() => _autoSaveSeconds = secs);
                     _restartAutoSaveTimer();
+                  } else if (val == 'check_updates') {
+                    unawaited(_checkForUpdates(silent: false));
                   } else if (val == 'shortcuts') {
                     _openShortcutsDialog();
                   }
@@ -1371,8 +1582,53 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
                       ],
                     ),
                   ),
+                  const PopupMenuDivider(),
+                  const PopupMenuItem(
+                    value: 'check_updates',
+                    child: Row(
+                      children: [
+                        Icon(Icons.system_update_alt, size: 15),
+                        SizedBox(width: 8),
+                        Text('Verificar Atualizações (v${UpdateService.currentVersion})...'),
+                      ],
+                    ),
+                  ),
                 ],
               ),
+              if (_availableUpdate != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+                  child: Tooltip(
+                    message: 'Nova versão ${_availableUpdate!.tagName} disponível',
+                    child: InkWell(
+                      onTap: () => _openUpdateDialog(_availableUpdate!),
+                      borderRadius: BorderRadius.circular(5),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: EditorTheme.accent.withValues(alpha: 0.2),
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(color: EditorTheme.accent.withValues(alpha: 0.65)),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.system_update_alt, size: 13, color: EditorTheme.selection),
+                            const SizedBox(width: 5),
+                            Text(
+                              'Atualizar ${_availableUpdate!.tagName}',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: EditorTheme.textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
               if (_isProcessing || _isImporting)
                 Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -1575,8 +1831,13 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
           filmstrips: _controller.filmstrips,
           timebase: _controller.sequence.timebase,
           isImporting: _isImporting,
+          pendingImports: _pendingImports,
           usageCounts: usageCounts,
           onImportPressed: _importMedia,
+          onDropFiles: _importMediaPaths,
+          onCancelImport: _cancelPendingImport,
+          proxyProgressByAssetId: _activeProxyByAssetId.map((k, v) => MapEntry(k, v.progress)),
+          onCancelAssetProxy: _cancelAssetProxy,
           onAddAssetToTimeline: (asset) => _controller.addAssetToTimeline(
             asset,
             startFrame: _controller.playheadFrame,
@@ -1695,8 +1956,13 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
           filmstrips: _controller.filmstrips,
           timebase: _controller.sequence.timebase,
           isImporting: _isImporting,
+          pendingImports: _pendingImports,
           usageCounts: _computeUsageCounts(),
           onImportPressed: _importMedia,
+          onDropFiles: _importMediaPaths,
+          onCancelImport: _cancelPendingImport,
+          proxyProgressByAssetId: _activeProxyByAssetId.map((k, v) => MapEntry(k, v.progress)),
+          onCancelAssetProxy: _cancelAssetProxy,
           onAddAssetToTimeline: (asset) => _controller.addAssetToTimeline(
             asset,
             startFrame: _controller.playheadFrame,
@@ -1944,8 +2210,13 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
           filmstrips: _controller.filmstrips,
           timebase: _controller.sequence.timebase,
           isImporting: _isImporting,
+          pendingImports: _pendingImports,
           usageCounts: usageCounts,
           onImportPressed: _importMedia,
+          onDropFiles: _importMediaPaths,
+          onCancelImport: _cancelPendingImport,
+          proxyProgressByAssetId: _activeProxyByAssetId.map((k, v) => MapEntry(k, v.progress)),
+          onCancelAssetProxy: _cancelAssetProxy,
           onAddAssetToTimeline: (asset) => _controller.addAssetToTimeline(
             asset,
             startFrame: _controller.playheadFrame,

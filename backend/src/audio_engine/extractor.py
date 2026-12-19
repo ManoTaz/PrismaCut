@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 
 import numpy as np
 
-from media_processor import find_binary
+from media_processor import find_binary, run_managed
 
 
 def extract_pcm_mono(
@@ -35,7 +34,7 @@ def extract_pcm_mono(
         "f32le",
         "pipe:1",
     ]
-    result = subprocess.run(cmd, capture_output=True, check=True)
+    result = run_managed(cmd, capture_output=True, check=True)
     if not result.stdout:
         return np.zeros(0, dtype=np.float32)
     return np.frombuffer(result.stdout, dtype=np.float32).copy()
@@ -67,7 +66,7 @@ def extract_pcm_stereo_or_mono(
         "f32le",
         "pipe:1",
     ]
-    result = subprocess.run(cmd, capture_output=True, check=True)
+    result = run_managed(cmd, capture_output=True, check=True)
     if not result.stdout:
         return np.zeros((0, channels), dtype=np.float32)
     flat = np.frombuffer(result.stdout, dtype=np.float32).copy()

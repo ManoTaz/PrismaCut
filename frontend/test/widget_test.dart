@@ -9,6 +9,7 @@ import 'package:editor_de_cortes/core/theme.dart';
 import 'package:editor_de_cortes/main.dart';
 import 'package:editor_de_cortes/models/project_models.dart';
 import 'package:editor_de_cortes/services/preferences_service.dart';
+import 'package:editor_de_cortes/services/update_service.dart';
 import 'package:editor_de_cortes/state/timeline_controller.dart';
 import 'package:editor_de_cortes/ui/inspector/inspector_panel.dart';
 import 'package:editor_de_cortes/ui/media_bin/media_bin_panel.dart';
@@ -1067,5 +1068,87 @@ void main() {
 
     await tester.pumpWidget(const SizedBox.shrink());
     await _flushIo(tester);
+  });
+
+  testWidgets('MediaBinPanel exibe itens em importação com progresso, porcentagem e bloqueio de arrasto', (tester) async {
+    PendingMediaImport? cancelled;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: EditorTheme.build(),
+        home: Scaffold(
+          body: SizedBox(
+            width: 260,
+            height: 500,
+            child: MediaBinPanel(
+              assets: const [],
+              filmstrips: const {},
+              timebase: 30,
+              isImporting: true,
+              pendingImports: const [
+                PendingMediaImport(
+                  id: 'imp-1',
+                  filePath: '/tmp/video_pesado.mp4',
+                  fileName: 'video_pesado.mp4',
+                  statusText: 'Gerando proxy...',
+                  progress: 0.42,
+                ),
+              ],
+              onCancelImport: (item) => cancelled = item,
+              onImportPressed: () {},
+              onAddAssetToTimeline: (_) {},
+              onPreviewAsset: (_) {},
+              onRemoveAsset: (_) {},
+              onRelocateAsset: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.text('video_pesado.mp4'), findsOneWidget);
+    expect(find.text('Gerando proxy...'), findsOneWidget);
+    expect(find.text('42%'), findsOneWidget);
+    expect(find.byType(CircularProgressIndicator), findsNWidgets(2));
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(find.byType(Draggable<MediaAsset>), findsNothing);
+
+    await tester.tap(find.byTooltip('Cancelar importação'));
+    await tester.pump();
+    expect(cancelled?.id, 'imp-1');
+  });
+
+  test('UpdateService compara versões e extrai instalador .exe da release do GitHub', () {
+    expect(UpdateService.compareVersions('1.0.1', '1.0.0'), greaterThan(0));
+    expect(UpdateService.compareVersions('v1.2.0', '1.1.9'), greaterThan(0));
+    expect(UpdateService.compareVersions('v1.0.0', '1.0.0'), 0);
+
+    final noUpdate = UpdateService.parseLatestReleaseJson(
+      {'tag_name': 'v1.0.0', 'assets': []},
+      currentVer: '1.0.0',
+    );
+    expect(noUpdate, isNull);
+
+    final update = UpdateService.parseLatestReleaseJson(
+      {
+        'tag_name': 'v1.1.0',
+        'name': 'Prisma Cut v1.1.0',
+        'body': 'Melhorias de importação.',
+        'html_url': 'https://github.com/ManoTaz/PrismaCut/releases/tag/v1.1.0',
+        'assets': [
+          {
+            'name': 'PrismaCut-Setup-1.1.0-win64.exe',
+            'size': 185000000,
+            'browser_download_url':
+                'https://github.com/ManoTaz/PrismaCut/releases/download/v1.1.0/PrismaCut-Setup-1.1.0-win64.exe',
+          },
+        ],
+      },
+      currentVer: '1.0.0',
+    );
+    expect(update, isNotNull);
+    expect(update!.version, '1.1.0');
+    expect(update.assetName, 'PrismaCut-Setup-1.1.0-win64.exe');
+    expect(update.downloadUrl, contains('PrismaCut-Setup-1.1.0-win64.exe'));
   });
 }
