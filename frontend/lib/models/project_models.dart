@@ -1,3 +1,15 @@
+enum MediaDragMode { both, videoOnly, audioOnly }
+
+class MediaDragPayload {
+  const MediaDragPayload(
+    this.asset, {
+    this.mode = MediaDragMode.both,
+  });
+
+  final MediaAsset asset;
+  final MediaDragMode mode;
+}
+
 /// Modelos canônicos da Timeline espelhando shared/schemas/project.schema.json.
 enum MediaType {
   video,
@@ -24,6 +36,7 @@ class MediaAsset {
     this.fpsDen,
     this.sampleRate,
     this.channels,
+    this.audioStreams,
     required this.durationFrames,
   });
 
@@ -38,7 +51,10 @@ class MediaAsset {
   final int? fpsDen;
   final int? sampleRate;
   final int? channels;
+  final int? audioStreams;
   final int durationFrames;
+
+  int get effectiveAudioStreams => audioStreams ?? ((channels ?? 0) > 0 ? 1 : 0);
 
   factory MediaAsset.fromJson(Map<String, dynamic> json) => MediaAsset(
         id: json['id'] as String,
@@ -52,6 +68,7 @@ class MediaAsset {
         fpsDen: json['fps_den'] as int?,
         sampleRate: json['sample_rate'] as int?,
         channels: json['channels'] as int?,
+        audioStreams: json['audio_streams'] as int?,
         durationFrames: json['duration_frames'] as int,
       );
 
@@ -67,6 +84,7 @@ class MediaAsset {
         'fps_den': fpsDen,
         'sample_rate': sampleRate,
         'channels': channels,
+        'audio_streams': audioStreams,
         'duration_frames': durationFrames,
       };
 }
@@ -158,6 +176,7 @@ class Clip {
     required this.inFrame,
     required this.outFrame,
     this.volumeDb = 0.0,
+    this.audioStreamIndex = 0,
     this.linkedClipId,
     this.linkGroupId,
     this.isMulticam = false,
@@ -188,6 +207,7 @@ class Clip {
   final int inFrame;
   final int outFrame;
   final double volumeDb;
+  final int audioStreamIndex;
   final String? linkedClipId;
   final String? linkGroupId;
   final bool isMulticam;
@@ -210,6 +230,7 @@ class Clip {
     int? inFrame,
     int? outFrame,
     double? volumeDb,
+    int? audioStreamIndex,
     String? linkedClipId,
     String? linkGroupId,
     bool? isMulticam,
@@ -234,6 +255,7 @@ class Clip {
       inFrame: inFrame ?? this.inFrame,
       outFrame: outFrame ?? this.outFrame,
       volumeDb: volumeDb ?? this.volumeDb,
+      audioStreamIndex: audioStreamIndex ?? this.audioStreamIndex,
       linkedClipId: clearLinkedClip ? null : (linkedClipId ?? this.linkedClipId),
       linkGroupId: clearLinkGroup ? null : (linkGroupId ?? this.linkGroupId),
       isMulticam: isMulticam ?? this.isMulticam,
@@ -258,6 +280,7 @@ class Clip {
         inFrame: json['in_frame'] as int,
         outFrame: json['out_frame'] as int,
         volumeDb: (json['volume_db'] as num?)?.toDouble() ?? 0.0,
+        audioStreamIndex: (json['audio_stream_index'] as int?) ?? 0,
         linkedClipId: json['linked_clip_id'] as String?,
         linkGroupId: json['link_group_id'] as String?,
         isMulticam: (json['is_multicam'] as bool?) ?? false,
@@ -281,6 +304,7 @@ class Clip {
         'in_frame': inFrame,
         'out_frame': outFrame,
         'volume_db': volumeDb,
+        'audio_stream_index': audioStreamIndex,
         'linked_clip_id': linkedClipId,
         'link_group_id': linkGroupId,
         'is_multicam': isMulticam,

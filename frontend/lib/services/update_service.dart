@@ -24,7 +24,7 @@ class AppReleaseInfo {
 }
 
 class UpdateService {
-  static const String currentVersion = '1.0.0';
+  static const String currentVersion = '1.0.2';
   static const String githubRepo = 'ManoTaz/PrismaCut';
 
   static List<int> _parseSemVer(String raw) {

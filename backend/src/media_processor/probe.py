@@ -42,7 +42,8 @@ def parse_ffprobe_payload(
     fmt = payload.get("format", {})
 
     video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
-    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    all_audio_streams = [s for s in streams if s.get("codec_type") == "audio"]
+    audio_stream = all_audio_streams[0] if all_audio_streams else None
 
     suffix = Path(file_path).suffix.lower()
     is_image = False
@@ -102,6 +103,7 @@ def parse_ffprobe_payload(
         fps_den=fps_den,
         sample_rate=sample_rate,
         channels=channels,
+        audio_streams=len(all_audio_streams),
         duration_frames=duration_frames,
     )
 

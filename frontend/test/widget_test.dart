@@ -1151,4 +1151,196 @@ void main() {
     expect(update.assetName, 'PrismaCut-Setup-1.1.0-win64.exe');
     expect(update.downloadUrl, contains('PrismaCut-Setup-1.1.0-win64.exe'));
   });
+
+  test('TimelineController desmembra múltiplas faixas de áudio vinculadas e resolve waveform por stream', () {
+    final ctrl = TimelineController();
+    const asset = MediaAsset(
+      id: 'obs_3a',
+      type: MediaType.video,
+      filePath: '/tmp/obs.mkv',
+      width: 1920,
+      height: 1080,
+      channels: 2,
+      audioStreams: 3,
+      durationFrames: 120,
+    );
+    ctrl.registerAsset(asset);
+    ctrl.setWaveform(
+      asset.id,
+      const WaveformPeaks(sampleRate: 16000, samplesPerBin: 256, mins: [-0.2], maxs: [0.2]),
+      audioStreamIndex: 0,
+    );
+    ctrl.setWaveform(
+      asset.id,
+      const WaveformPeaks(sampleRate: 16000, samplesPerBin: 256, mins: [-0.8], maxs: [0.8]),
+      audioStreamIndex: 2,
+    );
+
+    ctrl.addAssetToTimeline(asset, startFrame: 0);
+
+    expect(ctrl.sequence.audioTracks.length, 3);
+    final c0 = ctrl.sequence.audioTracks[0].clips.single;
+    final c1 = ctrl.sequence.audioTracks[1].clips.single;
+    final c2 = ctrl.sequence.audioTracks[2].clips.single;
+    expect(c0.audioStreamIndex, 0);
+    expect(c1.audioStreamIndex, 1);
+    expect(c2.audioStreamIndex, 2);
+    expect(c0.linkGroupId, isNotNull);
+    expect(c1.linkGroupId, c0.linkGroupId);
+    expect(c2.linkGroupId, c0.linkGroupId);
+    expect(ctrl.waveformForClip(c0)?.maxs.first, 0.2);
+    expect(ctrl.waveformForClip(c1), isNull);
+    expect(ctrl.waveformForClip(c2)?.maxs.first, 0.8);
+
+    ctrl.setPlayhead(60);
+    ctrl.splitAllAtPlayhead();
+    expect(ctrl.sequence.audioTracks[0].clips[1].audioStreamIndex, 0);
+    expect(ctrl.sequence.audioTracks[1].clips[1].audioStreamIndex, 1);
+    expect(ctrl.sequence.audioTracks[2].clips[1].audioStreamIndex, 2);
+  });
+
+  test('TimelineController moveClip com duplicate=true duplica o clipe e mantém o original', () {
+    final ctrl = TimelineController();
+    const asset = MediaAsset(
+      id: 'v_dup',
+      type: MediaType.video,
+      filePath: '/tmp/v_dup.mp4',
+      width: 1920,
+      height: 1080,
+      channels: 2,
+      audioStreams: 1,
+      durationFrames: 60,
+    );
+    ctrl.registerAsset(asset);
+    ctrl.addAssetToTimeline(asset, startFrame: 0);
+
+    final origVideo = ctrl.sequence.videoTracks[0].clips.single;
+    final origAudio = ctrl.sequence.audioTracks[0].clips.single;
+
+    ctrl.moveClip(
+      origVideo.id,
+      newStartFrame: 120,
+      targetTrackId: ctrl.sequence.videoTracks[1].id,
+      targetIsVideo: true,
+      duplicate: true,
+    );
+
+    expect(ctrl.sequence.videoTracks[0].clips.length, 1);
+    expect(ctrl.sequence.videoTracks[0].clips.single.id, origVideo.id);
+    expect(ctrl.sequence.videoTracks[1].clips.length, 1);
+    expect(ctrl.sequence.audioTracks[0].clips.length, 2);
+
+    final dupVideo = ctrl.sequence.videoTracks[1].clips.single;
+    final dupAudio = ctrl.sequence.audioTracks[0].clips.last;
+    expect(dupVideo.id, isNot(origVideo.id));
+    expect(dupAudio.id, isNot(origAudio.id));
+    expect(dupVideo.startFrame, 120);
+    expect(dupAudio.startFrame, 120);
+    expect(dupVideo.linkedClipId, dupAudio.id);
+    expect(dupAudio.linkedClipId, dupVideo.id);
+  });
+
+  testWidgets('MediaBinPanel exibe alças Só Vídeo e Só Áudio e addAssetToTrack respeita MediaDragMode', (tester) async {
+    final tempFile = File('${Directory.systemTemp.path}${Platform.pathSeparator}av_split_test_${DateTime.now().microsecondsSinceEpoch}.mp4');
+    tempFile.writeAsBytesSync(const [0, 1, 2, 3]);
+    addTearDown(() {
+      if (tempFile.existsSync()) tempFile.deleteSync();
+    });
+
+    final ctrl = TimelineController();
+    final asset = MediaAsset(
+      id: 'av_split',
+      type: MediaType.video,
+      filePath: tempFile.path,
+      width: 1920,
+      height: 1080,
+      channels: 2,
+      audioStreams: 2,
+      durationFrames: 60,
+    );
+    ctrl.registerAsset(asset);
+
+    ctrl.addAssetToTrack(
+      asset,
+      startFrame: 0,
+      targetTrackId: ctrl.sequence.videoTracks.first.id,
+      targetIsVideo: true,
+      mode: MediaDragMode.videoOnly,
+    );
+    expect(ctrl.sequence.videoTracks.first.clips.length, 1);
+    expect(ctrl.sequence.audioTracks.expand((t) => t.clips), isEmpty);
+
+    ctrl.addAssetToTrack(
+      asset,
+      startFrame: 100,
+      targetTrackId: ctrl.sequence.audioTracks.first.id,
+      targetIsVideo: false,
+      mode: MediaDragMode.audioOnly,
+    );
+    expect(ctrl.sequence.videoTracks.first.clips.length, 1);
+    expect(ctrl.sequence.audioTracks[0].clips.length, 1);
+    expect(ctrl.sequence.audioTracks[1].clips.length, 1);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: EditorTheme.build(),
+        home: Scaffold(
+          body: SizedBox(
+            width: 260,
+            height: 500,
+            child: MediaBinPanel(
+              assets: [asset],
+              filmstrips: const {},
+              timebase: 30,
+              isImporting: false,
+              onImportPressed: () {},
+              onAddAssetToTimeline: (_) {},
+              onPreviewAsset: (_) {},
+              onRemoveAsset: (_) {},
+              onRelocateAsset: (_) {},
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byTooltip('Arrastar só vídeo para a timeline'), findsOneWidget);
+    expect(find.byTooltip('Arrastar só áudio para a timeline'), findsOneWidget);
+    expect(find.byType(Draggable<MediaDragPayload>), findsNWidgets(2));
+  });
+
+  test('addAssetToTrack nunca sobrescreve clipe existente e cria faixa ao soltar em __new_track__', () {
+    final ctrl = TimelineController();
+    const asset = MediaAsset(
+      id: 'v_nodestroy',
+      type: MediaType.video,
+      filePath: '/tmp/v_nodestroy.mp4',
+      width: 1920,
+      height: 1080,
+      channels: 2,
+      audioStreams: 1,
+      durationFrames: 60,
+    );
+    ctrl.registerAsset(asset);
+
+    final v1Id = ctrl.sequence.videoTracks[0].id;
+    ctrl.addAssetToTrack(asset, startFrame: 0, targetTrackId: v1Id, targetIsVideo: true);
+    expect(ctrl.sequence.videoTracks[0].clips.length, 1);
+
+    // Solta outro clipe no mesmo frame de V1 -> deve ir para V2, sem apagar o de V1
+    ctrl.addAssetToTrack(asset, startFrame: 10, targetTrackId: v1Id, targetIsVideo: true);
+    expect(ctrl.sequence.videoTracks[0].clips.length, 1);
+    expect(ctrl.sequence.videoTracks[1].clips.length, 1);
+
+    // Solta um terceiro no mesmo frame -> deve criar V3 automaticamente
+    ctrl.addAssetToTrack(asset, startFrame: 10, targetTrackId: v1Id, targetIsVideo: true);
+    expect(ctrl.sequence.videoTracks.length, 3);
+    expect(ctrl.sequence.videoTracks[2].clips.length, 1);
+
+    // Solta direto na zona vazia __new_track__ -> cria V4
+    ctrl.addAssetToTrack(asset, startFrame: 0, targetTrackId: '__new_track__', targetIsVideo: true);
+    expect(ctrl.sequence.videoTracks.length, 4);
+    expect(ctrl.sequence.videoTracks[3].clips.length, 1);
+  });
 }

@@ -17,12 +17,14 @@ class SourcePreviewDialog extends StatefulWidget {
     required this.timebase,
     required this.onInsertToTimeline,
     this.onInsertRangeToTimeline,
+    this.onInsertWithMode,
   });
 
   final MediaAsset asset;
   final int timebase;
   final VoidCallback onInsertToTimeline;
   final void Function(int inFrame, int outFrame)? onInsertRangeToTimeline;
+  final void Function(int inFrame, int outFrame, MediaDragMode mode)? onInsertWithMode;
 
   @override
   State<SourcePreviewDialog> createState() => _SourcePreviewDialogState();
@@ -397,6 +399,26 @@ class _SourcePreviewDialogState extends State<SourcePreviewDialog> {
               onPressed: () => Navigator.of(context).pop(),
               child: const Text('Fechar'),
             ),
+            if (widget.onInsertWithMode != null &&
+                widget.asset.type == MediaType.video &&
+                widget.asset.effectiveAudioStreams > 0) ...[
+              OutlinedButton.icon(
+                onPressed: () {
+                  widget.onInsertWithMode!(effectiveIn, effectiveOut, MediaDragMode.videoOnly);
+                  Navigator.of(context).pop();
+                },
+                icon: const Icon(Icons.videocam_outlined, size: 15),
+                label: const Text('Só Vídeo'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () {
+                  widget.onInsertWithMode!(effectiveIn, effectiveOut, MediaDragMode.audioOnly);
+                  Navigator.of(context).pop();
+                },
+                icon: const Icon(Icons.audiotrack_outlined, size: 15),
+                label: const Text('Só Áudio'),
+              ),
+            ],
             FilledButton.icon(
               onPressed: () {
                 if (widget.onInsertRangeToTimeline != null && hasCustomRange) {

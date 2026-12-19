@@ -196,14 +196,16 @@ void main() {
     expect(ctrl.sequence.videoTracks[0].clips.first.startFrame, 15);
   });
 
-  test('sobrepor clipe na mesma faixa faz overwrite em vez de duplicar espaço', () {
+  test('sobrepor clipe na mesma faixa com moveClip faz overwrite em vez de duplicar espaço', () {
     final ctrl = TimelineController();
     final asset = MediaAsset(id: 'v1', type: MediaType.video, filePath: '/tmp/v.mp4', channels: 0, durationFrames: 100);
     final asset2 = MediaAsset(id: 'v2', type: MediaType.video, filePath: '/tmp/v2.mp4', channels: 0, durationFrames: 40);
     ctrl.registerAsset(asset);
     ctrl.registerAsset(asset2);
     ctrl.addAssetToTrack(asset, startFrame: 0, targetTrackId: 'v1', targetIsVideo: true);
-    ctrl.addAssetToTrack(asset2, startFrame: 30, targetTrackId: 'v1', targetIsVideo: true);
+    ctrl.addAssetToTrack(asset2, startFrame: 120, targetTrackId: 'v1', targetIsVideo: true);
+    final clip2Id = ctrl.sequence.videoTracks[0].clips.last.id;
+    ctrl.moveClip(clip2Id, newStartFrame: 30, targetTrackId: 'v1', targetIsVideo: true);
 
     final clips = ctrl.sequence.videoTracks[0].clips;
     expect(clips.length, 3);
@@ -1070,5 +1072,163 @@ void main() {
     expect(ctrl.linkedSelectionEnabled, isFalse);
     ctrl.toggleLinkedSelection();
     expect(ctrl.linkedSelectionEnabled, isTrue);
+  });
+
+  test('replaceClipWithAsset deixa espaço vazio quando o novo vídeo é menor', () {
+    final ctrl = TimelineController();
+    final longV = MediaAsset(
+      id: 'v_long',
+      type: MediaType.video,
+      filePath: '/tmp/long.mp4',
+      channels: 2,
+      durationFrames: 100,
+    );
+    final nextV = MediaAsset(
+      id: 'v_next',
+      type: MediaType.video,
+      filePath: '/tmp/next.mp4',
+      channels: 2,
+      durationFrames: 50,
+    );
+    final shortV = MediaAsset(
+      id: 'v_short',
+      type: MediaType.video,
+      filePath: '/tmp/short.mp4',
+      channels: 2,
+      durationFrames: 40,
+    );
+    ctrl.registerAsset(longV);
+    ctrl.registerAsset(nextV);
+    ctrl.registerAsset(shortV);
+
+    ctrl.addAssetToTrack(longV, startFrame: 0, targetTrackId: 'v1', targetIsVideo: true);
+    ctrl.addAssetToTrack(nextV, startFrame: 100, targetTrackId: 'v1', targetIsVideo: true);
+    final targetClip = ctrl.sequence.videoTracks[0].clips.first;
+
+    ctrl.replaceClipWithAsset(targetClip.id, shortV);
+
+    final vClips = ctrl.sequence.videoTracks[0].clips;
+    final aClips = ctrl.sequence.audioTracks[0].clips;
+    expect(vClips.length, 2);
+    expect(vClips[0].assetId, 'v_short');
+    expect(vClips[0].startFrame, 0);
+    expect(vClips[0].endFrame, 40);
+    // Clipe seguinte permanece na posição original, deixando lacuna de 40..100
+    expect(vClips[1].assetId, 'v_next');
+    expect(vClips[1].startFrame, 100);
+    expect(vClips[1].endFrame, 150);
+    expect(aClips[0].assetId, 'v_short');
+    expect(aClips[0].endFrame, 40);
+    expect(aClips[1].startFrame, 100);
+  });
+
+  test('replaceClipWithAsset empurra clipes à frente em todas as faixas quando o novo vídeo é maior', () {
+    final ctrl = TimelineController();
+    final shortV = MediaAsset(
+      id: 'v_short',
+      type: MediaType.video,
+      filePath: '/tmp/short.mp4',
+      channels: 0,
+      durationFrames: 40,
+    );
+    final nextV = MediaAsset(
+      id: 'v_next',
+      type: MediaType.video,
+      filePath: '/tmp/next.mp4',
+      channels: 0,
+      durationFrames: 30,
+    );
+    final extraA = MediaAsset(
+      id: 'a_extra',
+      type: MediaType.audio,
+      filePath: '/tmp/extra.wav',
+      channels: 2,
+      durationFrames: 25,
+    );
+    final longV = MediaAsset(
+      id: 'v_long',
+      type: MediaType.video,
+      filePath: '/tmp/long.mp4',
+      channels: 2,
+      durationFrames: 90,
+    );
+    ctrl.registerAsset(shortV);
+    ctrl.registerAsset(nextV);
+    ctrl.registerAsset(extraA);
+    ctrl.registerAsset(longV);
+
+    ctrl.addAssetToTrack(shortV, startFrame: 0, targetTrackId: 'v1', targetIsVideo: true);
+    ctrl.addAssetToTrack(nextV, startFrame: 40, targetTrackId: 'v1', targetIsVideo: true);
+    ctrl.addAssetToTrack(extraA, startFrame: 60, targetTrackId: 'a1', targetIsVideo: false);
+    // Cria um clipe de áudio na posição 0..30 de A1 para forçar o novo áudio ir para uma faixa segura (A2)
+    final bgA = MediaAsset(
+      id: 'a_bg',
+      type: MediaType.audio,
+      filePath: '/tmp/bg.wav',
+      channels: 2,
+      durationFrames: 30,
+    );
+    ctrl.registerAsset(bgA);
+    ctrl.addAssetToTrack(bgA, startFrame: 0, targetTrackId: 'a1', targetIsVideo: false);
+
+    final targetClip = ctrl.sequence.videoTracks[0].clips.first;
+    ctrl.replaceClipWithAsset(targetClip.id, longV);
+
+    // delta = 90 - 40 = +50
+    final vClips = ctrl.sequence.videoTracks[0].clips;
+    expect(vClips[0].assetId, 'v_long');
+    expect(vClips[0].startFrame, 0);
+    expect(vClips[0].endFrame, 90);
+    expect(vClips[1].assetId, 'v_next');
+    expect(vClips[1].startFrame, 90);
+    expect(vClips[1].endFrame, 120);
+
+    // Clipe em A1 antes de oldEnd (0..30) não move; o após oldEnd (60..85) empurra +50 -> 110..135
+    final a1Clips = ctrl.sequence.audioTracks[0].clips;
+    expect(a1Clips[0].assetId, 'a_bg');
+    expect(a1Clips[0].startFrame, 0);
+    expect(a1Clips[1].assetId, 'a_extra');
+    expect(a1Clips[1].startFrame, 110);
+    expect(a1Clips[1].endFrame, 135);
+
+    // Como A1 estava ocupada em 0..30, o áudio do vídeo substituto foi para uma nova faixa segura (A2)
+    expect(ctrl.sequence.audioTracks.length, 2);
+    final a2Clip = ctrl.sequence.audioTracks[1].clips.single;
+    expect(a2Clip.assetId, 'v_long');
+    expect(a2Clip.startFrame, 0);
+    expect(a2Clip.endFrame, 90);
+    expect(vClips[0].linkedClipId, a2Clip.id);
+  });
+
+  test('replaceClipWithAsset com videoOnly mantém o áudio existente intacto', () {
+    final ctrl = TimelineController();
+    final v1 = MediaAsset(
+      id: 'v1',
+      type: MediaType.video,
+      filePath: '/tmp/v1.mp4',
+      channels: 2,
+      durationFrames: 60,
+    );
+    final v2 = MediaAsset(
+      id: 'v2',
+      type: MediaType.video,
+      filePath: '/tmp/v2.mp4',
+      channels: 2,
+      durationFrames: 60,
+    );
+    ctrl.registerAsset(v1);
+    ctrl.registerAsset(v2);
+
+    ctrl.addAssetToTrack(v1, startFrame: 0, targetTrackId: 'v1', targetIsVideo: true);
+    final targetClip = ctrl.sequence.videoTracks[0].clips.first;
+
+    ctrl.replaceClipWithAsset(targetClip.id, v2, mode: MediaDragMode.videoOnly);
+
+    final vClip = ctrl.sequence.videoTracks[0].clips.single;
+    final aClip = ctrl.sequence.audioTracks[0].clips.single;
+    expect(vClip.assetId, 'v2');
+    expect(vClip.linkedClipId, isNull);
+    expect(aClip.assetId, 'v1');
+    expect(aClip.linkedClipId, isNull);
   });
 }

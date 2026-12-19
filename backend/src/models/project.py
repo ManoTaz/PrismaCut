@@ -22,6 +22,7 @@ class MediaAsset(BaseModel):
     fps_den: int | None = None
     sample_rate: int | None = None
     channels: int | None = None
+    audio_streams: int | None = None
     duration_frames: int = Field(ge=1)
 
 
@@ -44,6 +45,7 @@ class Clip(BaseModel):
     in_frame: int = Field(ge=0)
     out_frame: int = Field(ge=1)
     volume_db: float = 0.0
+    audio_stream_index: int = Field(ge=0, default=0)
     disabled: bool = False
     linked_clip_id: str | None = None
     link_group_id: str | None = None

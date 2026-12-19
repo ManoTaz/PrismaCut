@@ -51,6 +51,9 @@ class TimelinePanel extends StatefulWidget {
 }
 
 class _TimelinePanelState extends State<TimelinePanel> {
+  static const double _topBreathingHeight = 40.0;
+  static const double _bottomBreathingHeight = 44.0;
+
   final ScrollController _hScroll = ScrollController();
   final ScrollController _vScroll = ScrollController();
   final ScrollController _headerVScroll = ScrollController();
@@ -62,12 +65,17 @@ class _TimelinePanelState extends State<TimelinePanel> {
   double _trackResizeStartY = 0.0;
   double _trackResizeInitialH = 58.0;
   String? _tappedSelectedClipId;
+  String? _hoverDragClipCandidateId;
+  String? _hoverReplaceClipId;
+  double? _lastZoom;
+  bool _skipNextZoomAnchor = false;
 
   @override
   void initState() {
     super.initState();
     widget.controller.playheadNotifier.addListener(_onControllerTick);
     widget.controller.zoomToFitTrigger.addListener(_onZoomToFitRequested);
+    HardwareKeyboard.instance.addHandler(_handleHardwareKey);
     _hScroll.addListener(_onHorizontalScroll);
     _vScroll.addListener(() => _syncVerticalScroll(_vScroll, _headerVScroll));
     _headerVScroll.addListener(() => _syncVerticalScroll(_headerVScroll, _vScroll));
@@ -99,6 +107,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
     widget.controller.playheadNotifier.removeListener(_onControllerTick);
     widget.controller.zoomToFitTrigger.removeListener(_onZoomToFitRequested);
     _hScroll.removeListener(_onHorizontalScroll);
@@ -108,10 +117,33 @@ class _TimelinePanelState extends State<TimelinePanel> {
     super.dispose();
   }
 
+  bool _handleHardwareKey(KeyEvent event) {
+    if (_hoverDragClipCandidateId == null && _hoverReplaceClipId == null) {
+      return false;
+    }
+    final nextReplaceId =
+        HardwareKeyboard.instance.isAltPressed ? _hoverDragClipCandidateId : null;
+    if (nextReplaceId != _hoverReplaceClipId && mounted) {
+      setState(() => _hoverReplaceClipId = nextReplaceId);
+      if (nextReplaceId != null) {
+        widget.controller.clearSnapGuide();
+      }
+    }
+    return false;
+  }
+
+  Clip? _findClipAtFrame(Track track, int frame) {
+    for (final c in track.clips) {
+      if (frame >= c.startFrame && frame < c.endFrame) return c;
+    }
+    return null;
+  }
+
   void _onZoomToFitRequested() {
     final ctrl = widget.controller;
     final dur = ctrl.sequence.durationFrames;
     if (dur <= 0) {
+      _skipNextZoomAnchor = true;
       ctrl.setZoom(2.0);
       if (_hScroll.hasClients && _hScroll.position.hasContentDimensions) {
         _hScroll.jumpTo(0.0);
@@ -121,7 +153,8 @@ class _TimelinePanelState extends State<TimelinePanel> {
     if (!_hScroll.hasClients || !_hScroll.position.hasViewportDimension) return;
     final viewportW = _hScroll.position.viewportDimension;
     final targetW = math.max(100.0, viewportW - 32.0);
-    final fitZoom = (targetW / dur).clamp(0.25, 16.0);
+    final fitZoom = (targetW / dur).clamp(0.005, 16.0);
+    _skipNextZoomAnchor = true;
     ctrl.setZoom(fitZoom);
     if (_hScroll.position.hasContentDimensions) {
       _hScroll.jumpTo(0.0);
@@ -202,7 +235,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
 
     final seq = ctrl.sequence;
     final hits = <String>[];
-    var y = 0.0;
+    var y = _topBreathingHeight;
 
     void scanTrack(Track track) {
       for (final c in track.clips) {
@@ -236,6 +269,34 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final ctrl = widget.controller;
     final seq = ctrl.sequence;
     final zoom = ctrl.zoomPixelsPerFrame;
+    final prevZoom = _lastZoom;
+    _lastZoom = zoom;
+    if (prevZoom != null && prevZoom != zoom) {
+      if (_skipNextZoomAnchor) {
+        _skipNextZoomAnchor = false;
+      } else if (_hScroll.hasClients &&
+          _hScroll.position.hasViewportDimension &&
+          _hScroll.position.hasPixels) {
+        final oldOffset = _hScroll.offset;
+        final viewportW = _hScroll.position.viewportDimension;
+        final oldPlayheadX = ctrl.playheadFrame * prevZoom;
+        final screenX = oldPlayheadX - oldOffset;
+        final anchorX = (screenX >= 0 && screenX <= viewportW)
+            ? screenX
+            : viewportW * 0.5;
+        final targetOffset = ctrl.playheadFrame * zoom - anchorX;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted ||
+              !_hScroll.hasClients ||
+              !_hScroll.position.hasContentDimensions) {
+            return;
+          }
+          _hScroll.jumpTo(
+            targetOffset.clamp(0.0, _hScroll.position.maxScrollExtent),
+          );
+        });
+      }
+    }
     final timelineFrames = math.max(seq.durationFrames + seq.timebase * 10, seq.timebase * 30);
 
     return Container(
@@ -327,11 +388,23 @@ class _TimelinePanelState extends State<TimelinePanel> {
                                           children: [
                                             Column(
                                               children: [
+                                                _buildEmptyDropZone(
+                                                  ctrl,
+                                                  isVideo: true,
+                                                  width: canvasWidth,
+                                                  height: _topBreathingHeight,
+                                                ),
                                                 for (final track in seq.videoTracks.reversed)
                                                   _buildTrackLane(ctrl, track, isVideo: true, width: canvasWidth),
                                                 const Divider(height: 2, color: EditorTheme.border),
                                                 for (final track in seq.audioTracks)
                                                   _buildTrackLane(ctrl, track, isVideo: false, width: canvasWidth),
+                                                _buildEmptyDropZone(
+                                                  ctrl,
+                                                  isVideo: false,
+                                                  width: canvasWidth,
+                                                  height: _bottomBreathingHeight,
+                                                ),
                                               ],
                                             ),
                                             if (_marqueeStart != null && _marqueeCurrent != null)
@@ -1215,11 +1288,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 controller: _headerVScroll,
                 child: Column(
                   children: [
+                    const SizedBox(height: _topBreathingHeight),
                     for (final track in seq.videoTracks.reversed)
                       _trackHeaderTile(ctrl, track, isVideo: true),
                     const Divider(height: 2, color: EditorTheme.border),
                     for (final track in seq.audioTracks)
                       _trackHeaderTile(ctrl, track, isVideo: false),
+                    const SizedBox(height: _bottomBreathingHeight),
                   ],
                 ),
               ),
@@ -1457,6 +1532,119 @@ class _TimelinePanelState extends State<TimelinePanel> {
     );
   }
 
+  Widget _buildEmptyDropZone(
+    TimelineController ctrl, {
+    required bool isVideo,
+    required double width,
+    required double height,
+  }) {
+    final zoom = ctrl.zoomPixelsPerFrame;
+    return Builder(
+      builder: (zoneContext) => DragTarget<Object>(
+        onWillAcceptWithDetails: (details) {
+          final data = details.data;
+          if (data is _ClipDragPayload) return data.isVideo == isVideo;
+          if (data is MediaDragPayload) {
+            if (data.mode == MediaDragMode.audioOnly) {
+              return !isVideo && data.asset.effectiveAudioStreams > 0;
+            }
+            if (data.mode == MediaDragMode.videoOnly) {
+              return isVideo &&
+                  (data.asset.type == MediaType.video || data.asset.type == MediaType.image);
+            }
+            return isVideo
+                ? (data.asset.type == MediaType.video || data.asset.type == MediaType.image)
+                : data.asset.type == MediaType.audio;
+          }
+          if (data is MediaAsset) {
+            return isVideo
+                ? (data.type == MediaType.video || data.type == MediaType.image)
+                : data.type == MediaType.audio;
+          }
+          return false;
+        },
+        onMove: (details) {
+          final box = zoneContext.findRenderObject() as RenderBox?;
+          final localDx = box != null ? box.globalToLocal(details.offset).dx : 0.0;
+          final hoverFrame = math.max(0, (localDx / zoom).round());
+          final data = details.data;
+          if (data is _ClipDragPayload) {
+            ctrl.previewSnapAt(
+              hoverFrame,
+              excludeClipIds: ctrl.isClipSelected(data.clipId)
+                  ? ctrl.selectedClipIds
+                  : {data.clipId},
+              clipDuration: data.durationFrames,
+            );
+          } else if (data is MediaDragPayload) {
+            ctrl.previewSnapAt(hoverFrame, clipDuration: data.asset.durationFrames);
+          } else if (data is MediaAsset) {
+            ctrl.previewSnapAt(hoverFrame, clipDuration: data.durationFrames);
+          }
+        },
+        onLeave: (_) => ctrl.clearSnapGuide(),
+        onAcceptWithDetails: (details) {
+          ctrl.clearSnapGuide();
+          final box = zoneContext.findRenderObject() as RenderBox?;
+          final localDx = box != null ? box.globalToLocal(details.offset).dx : 0.0;
+          final dropFrame = math.max(0, (localDx / zoom).round());
+          final data = details.data;
+          if (data is MediaDragPayload) {
+            ctrl.addAssetToTrack(
+              data.asset,
+              startFrame: dropFrame,
+              targetTrackId: '__new_track__',
+              targetIsVideo: isVideo,
+              mode: data.mode,
+            );
+          } else if (data is MediaAsset) {
+            ctrl.addAssetToTrack(
+              data,
+              startFrame: dropFrame,
+              targetTrackId: '__new_track__',
+              targetIsVideo: isVideo,
+            );
+          } else if (data is _ClipDragPayload) {
+            ctrl.moveClip(
+              data.clipId,
+              newStartFrame: dropFrame,
+              targetTrackId: '__new_track__',
+              targetIsVideo: isVideo,
+              duplicate: HardwareKeyboard.instance.isAltPressed,
+            );
+          }
+        },
+        builder: (context, candidateData, _) {
+          final isHovering = candidateData.isNotEmpty;
+          return Container(
+            width: width,
+            height: height,
+            decoration: BoxDecoration(
+              color: isHovering
+                  ? EditorTheme.accent.withValues(alpha: 0.12)
+                  : EditorTheme.bgVoid.withValues(alpha: 0.4),
+              border: isHovering
+                  ? Border.all(color: EditorTheme.accent.withValues(alpha: 0.65), width: 1)
+                  : null,
+            ),
+            alignment: Alignment.centerLeft,
+            padding: const EdgeInsets.only(left: 12),
+            child: isHovering
+                ? Text(
+                    isVideo ? '+ Nova faixa de vídeo' : '+ Nova faixa de áudio',
+                    style: const TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      color: EditorTheme.selection,
+                    ),
+                  )
+                : null,
+          );
+        },
+      ),
+    );
+  }
+
   Widget _buildTrackLane(
     TimelineController ctrl,
     Track track, {
@@ -1473,6 +1661,18 @@ class _TimelinePanelState extends State<TimelinePanel> {
             if (track.locked) return false;
             final data = details.data;
             if (data is _ClipDragPayload) return data.isVideo == isVideo;
+            if (data is MediaDragPayload) {
+              if (data.mode == MediaDragMode.audioOnly) {
+                return !isVideo && data.asset.effectiveAudioStreams > 0;
+              }
+              if (data.mode == MediaDragMode.videoOnly) {
+                return isVideo &&
+                    (data.asset.type == MediaType.video || data.asset.type == MediaType.image);
+              }
+              return isVideo
+                  ? (data.asset.type == MediaType.video || data.asset.type == MediaType.image)
+                  : data.asset.type == MediaType.audio;
+            }
             if (data is MediaAsset) {
               return isVideo
                   ? (data.type == MediaType.video || data.type == MediaType.image)
@@ -1493,18 +1693,64 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     : {data.clipId},
                 clipDuration: data.durationFrames,
               );
-            } else if (data is MediaAsset) {
-              ctrl.previewSnapAt(hoverFrame, clipDuration: data.durationFrames);
+            } else if (data is MediaDragPayload || data is MediaAsset) {
+              final hoveredClip = _findClipAtFrame(track, hoverFrame);
+              _hoverDragClipCandidateId = hoveredClip?.id;
+              final nextReplaceId =
+                  HardwareKeyboard.instance.isAltPressed ? hoveredClip?.id : null;
+              if (nextReplaceId != _hoverReplaceClipId) {
+                setState(() => _hoverReplaceClipId = nextReplaceId);
+              }
+              if (nextReplaceId != null) {
+                ctrl.clearSnapGuide();
+              } else {
+                final dur = data is MediaDragPayload
+                    ? data.asset.durationFrames
+                    : (data as MediaAsset).durationFrames;
+                ctrl.previewSnapAt(hoverFrame, clipDuration: dur);
+              }
             }
           },
-          onLeave: (_) => ctrl.clearSnapGuide(),
+          onLeave: (_) {
+            _hoverDragClipCandidateId = null;
+            if (_hoverReplaceClipId != null) {
+              setState(() => _hoverReplaceClipId = null);
+            }
+            ctrl.clearSnapGuide();
+          },
           onAcceptWithDetails: (details) {
+            _hoverDragClipCandidateId = null;
+            if (_hoverReplaceClipId != null) {
+              setState(() => _hoverReplaceClipId = null);
+            }
             ctrl.clearSnapGuide();
             final box = laneContext.findRenderObject() as RenderBox?;
             final localDx = box != null ? box.globalToLocal(details.offset).dx : 0.0;
             final dropFrame = math.max(0, (localDx / zoom).round());
             final data = details.data;
-            if (data is MediaAsset) {
+            if (data is MediaDragPayload) {
+              if (HardwareKeyboard.instance.isAltPressed) {
+                final targetClip = _findClipAtFrame(track, dropFrame);
+                if (targetClip != null) {
+                  ctrl.replaceClipWithAsset(targetClip.id, data.asset, mode: data.mode);
+                  return;
+                }
+              }
+              ctrl.addAssetToTrack(
+                data.asset,
+                startFrame: dropFrame,
+                targetTrackId: track.id,
+                targetIsVideo: isVideo,
+                mode: data.mode,
+              );
+            } else if (data is MediaAsset) {
+              if (HardwareKeyboard.instance.isAltPressed) {
+                final targetClip = _findClipAtFrame(track, dropFrame);
+                if (targetClip != null) {
+                  ctrl.replaceClipWithAsset(targetClip.id, data);
+                  return;
+                }
+              }
               ctrl.addAssetToTrack(
                 data,
                 startFrame: dropFrame,
@@ -1512,11 +1758,13 @@ class _TimelinePanelState extends State<TimelinePanel> {
                 targetIsVideo: isVideo,
               );
             } else if (data is _ClipDragPayload) {
+              final duplicate = HardwareKeyboard.instance.isAltPressed;
               ctrl.moveClip(
                 data.clipId,
                 newStartFrame: dropFrame,
                 targetTrackId: track.id,
                 targetIsVideo: isVideo,
+                duplicate: duplicate,
               );
             }
           },
@@ -1635,6 +1883,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
     TimelineController ctrl,
     Clip clip,
     MediaAsset? asset,
+    double clipLeft,
     double clipWidth,
     double trackHeight,
   ) {
@@ -1664,21 +1913,31 @@ class _TimelinePanelState extends State<TimelinePanel> {
     final durSec = clip.durationFrames / fps;
     final thumbHeight = math.max(24.0, trackHeight - 8);
     final tileWidth = math.max(32.0, thumbHeight * 16.0 / 9.0);
-    final tileCount = math.min(24, (clipWidth / tileWidth).ceil());
+    final totalTiles = math.max(1, (clipWidth / tileWidth).ceil());
+
+    final scrollOffset = _hScroll.hasClients ? _hScroll.offset : 0.0;
+    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final visLeft = scrollOffset - clipLeft - 120.0;
+    final visRight = visLeft + viewportWidth + 240.0;
+    final firstTile = (visLeft / tileWidth).floor().clamp(0, totalTiles - 1);
+    final lastTile = (visRight / tileWidth).ceil().clamp(firstTile, totalTiles - 1);
 
     return Positioned.fill(
       child: ClipRRect(
         borderRadius: BorderRadius.circular(3),
         child: Opacity(
           opacity: 0.78,
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+          child: Stack(
             children: [
-              for (var i = 0; i < tileCount; i++)
-                Expanded(
+              for (var i = firstTile; i <= lastTile; i++)
+                Positioned(
+                  left: i * tileWidth,
+                  top: 0,
+                  bottom: 0,
+                  width: math.max(1.0, math.min(tileWidth, clipWidth - i * tileWidth)),
                   child: _buildNearestThumb(
                     frames,
-                    inSec + ((i + 0.5) / tileCount) * durSec,
+                    inSec + ((i + 0.5) / totalTiles) * durSec,
                   ),
                 ),
             ],
@@ -1727,7 +1986,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
             : (asset?.type == MediaType.composition
                 ? Colors.teal
                 : (asset?.type == MediaType.image ? EditorTheme.imageClip : EditorTheme.videoClip)));
-    final wf = !isVideo ? ctrl.waveforms[clip.assetId] : null;
+    final wf = !isVideo ? ctrl.waveformForClip(clip) : null;
     final compObj = (asset?.type == MediaType.composition && asset?.compositionId != null)
         ? ctrl.project.compositions.where((c) => c.id == asset!.compositionId).firstOrNull
         : null;
@@ -1766,18 +2025,37 @@ class _TimelinePanelState extends State<TimelinePanel> {
           children: [
             if (wf != null)
               Positioned.fill(
-                child: CustomPaint(
-                  painter: WaveformPainter(
-                    peaks: wf,
-                    inFrame: clip.inFrame,
-                    outFrame: clip.outFrame,
-                    timebase: ctrl.sequence.timebase,
-                    ntsc: ctrl.sequence.ntsc,
+                child: Builder(
+                  builder: (ctx) {
+                    final scrollOffset = _hScroll.hasClients ? _hScroll.offset : 0.0;
+                    final viewportW = MediaQuery.sizeOf(ctx).width;
+                    final visStart = (scrollOffset - left - 64.0).clamp(0.0, width);
+                    final visEnd = (scrollOffset - left + viewportW + 64.0).clamp(visStart, width);
+                    return CustomPaint(
+                      painter: WaveformPainter(
+                        peaks: wf,
+                        inFrame: clip.inFrame,
+                        outFrame: clip.outFrame,
+                        timebase: ctrl.sequence.timebase,
+                        ntsc: ctrl.sequence.ntsc,
+                        visibleStartPx: visStart,
+                        visibleEndPx: visEnd,
+                      ),
+                    );
+                  },
+                ),
+              )
+            else if (!isVideo)
+              Positioned.fill(
+                child: Center(
+                  child: Container(
+                    height: 1.0,
+                    color: EditorTheme.waveform.withValues(alpha: 0.45),
                   ),
                 ),
               ),
             if (isVideo && trackHeight >= 56.0 && width >= 36.0)
-              _buildVideoClipThumbnails(ctrl, clip, asset, width, trackHeight),
+              _buildVideoClipThumbnails(ctrl, clip, asset, left, width, trackHeight),
             for (final marker in clip.markers)
               if (clip.inFrame <= marker.sourceFrame && marker.sourceFrame < clip.outFrame)
                 Positioned(
@@ -1960,6 +2238,51 @@ class _TimelinePanelState extends State<TimelinePanel> {
             onAcceptWithDetails: (details) => ctrl.applyTransformPreset(clip.id, details.data),
             builder: (context, candidatePresets, _) {
               final isPresetHover = candidatePresets.isNotEmpty;
+              final isReplaceHover = _hoverReplaceClipId == clip.id;
+              Widget clipChild = draggableClip;
+              if (isReplaceHover) {
+                clipChild = Stack(
+                  fit: StackFit.passthrough,
+                  children: [
+                    Container(
+                      decoration: BoxDecoration(
+                        border: Border.all(color: EditorTheme.accent, width: 2.5),
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: draggableClip,
+                    ),
+                    Positioned(
+                      right: 4,
+                      top: 4,
+                      child: IgnorePointer(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: EditorTheme.accent,
+                            borderRadius: BorderRadius.circular(3),
+                          ),
+                          child: const Text(
+                            'Substituir',
+                            style: TextStyle(
+                              fontSize: 9,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              } else if (isPresetHover) {
+                clipChild = Container(
+                  decoration: BoxDecoration(
+                    border: Border.all(color: EditorTheme.accentAmber, width: 2.5),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: draggableClip,
+                );
+              }
               return GestureDetector(
                 onDoubleTap: () {
                   if (compObj != null) {
@@ -2008,15 +2331,7 @@ class _TimelinePanelState extends State<TimelinePanel> {
                     ctrl.clearSelection();
                   }
                 },
-                child: isPresetHover
-                    ? Container(
-                        decoration: BoxDecoration(
-                          border: Border.all(color: EditorTheme.accentAmber, width: 2.5),
-                          borderRadius: BorderRadius.circular(4),
-                        ),
-                        child: draggableClip,
-                      )
-                    : draggableClip,
+                child: clipChild,
               );
             },
           ),

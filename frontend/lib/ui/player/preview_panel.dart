@@ -34,6 +34,7 @@ class _AudioPlayerSlot {
   final Player player;
   String? loadedPath;
   String? activeClipId;
+  int? loadedAudioStreamIndex;
 
   Future<void> dispose() async {
     await player.dispose();
@@ -365,7 +366,19 @@ class _PreviewPanelState extends State<PreviewPanel> {
       final slot = _audioPlayers.putIfAbsent(track.id, _AudioPlayerSlot.new);
       if (slot.loadedPath != asset.filePath) {
         slot.loadedPath = asset.filePath;
+        slot.loadedAudioStreamIndex = null;
         await slot.player.open(Media(asset.filePath), play: false);
+      }
+
+      if (slot.loadedAudioStreamIndex != activeClip.audioStreamIndex) {
+        final realTracks = slot.player.state.tracks.audio
+            .where((t) => t.id != 'auto' && t.id != 'no')
+            .toList();
+        if (realTracks.isNotEmpty) {
+          final targetIdx = activeClip.audioStreamIndex.clamp(0, realTracks.length - 1);
+          await slot.player.setAudioTrack(realTracks[targetIdx]);
+          slot.loadedAudioStreamIndex = activeClip.audioStreamIndex;
+        }
       }
 
       final sourceFrame = activeClip.inFrame + (ctrl.playheadFrame - activeClip.startFrame);

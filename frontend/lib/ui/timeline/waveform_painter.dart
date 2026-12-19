@@ -14,6 +14,8 @@ class WaveformPainter extends CustomPainter {
     required this.timebase,
     required this.ntsc,
     this.color = EditorTheme.waveform,
+    this.visibleStartPx = 0.0,
+    this.visibleEndPx,
   });
 
   final WaveformPeaks peaks;
@@ -22,6 +24,8 @@ class WaveformPainter extends CustomPainter {
   final int timebase;
   final bool ntsc;
   final Color color;
+  final double visibleStartPx;
+  final double? visibleEndPx;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -42,11 +46,18 @@ class WaveformPainter extends CustomPainter {
       ..strokeWidth = 1.0;
 
     final midY = size.height / 2.0;
-    final pixelCount = size.width.floor().clamp(1, 4096);
+    final startPx = visibleStartPx.floor().clamp(0, size.width.ceil());
+    final endPx = (visibleEndPx ?? size.width).ceil().clamp(startPx, size.width.ceil());
 
-    for (var px = 0; px < pixelCount; px++) {
-      final b0 = startBin + ((px * totalBins) ~/ pixelCount);
-      final b1 = math.max(b0 + 1, startBin + (((px + 1) * totalBins) ~/ pixelCount));
+    final baselinePaint = Paint()
+      ..color = color.withValues(alpha: 0.45)
+      ..strokeWidth = 1.0;
+    canvas.drawLine(Offset(startPx.toDouble(), midY), Offset(endPx.toDouble(), midY), baselinePaint);
+
+    final totalWidth = size.width;
+    for (var px = startPx; px < endPx; px++) {
+      final b0 = startBin + ((px / totalWidth) * totalBins).floor();
+      final b1 = math.max(b0 + 1, startBin + (((px + 1) / totalWidth) * totalBins).ceil());
 
       var minVal = 0.0;
       var maxVal = 0.0;
@@ -66,7 +77,9 @@ class WaveformPainter extends CustomPainter {
     return oldDelegate.peaks != peaks ||
         oldDelegate.inFrame != inFrame ||
         oldDelegate.outFrame != outFrame ||
-        oldDelegate.color != color;
+        oldDelegate.color != color ||
+        oldDelegate.visibleStartPx != visibleStartPx ||
+        oldDelegate.visibleEndPx != visibleEndPx;
   }
 }
 
@@ -88,7 +101,20 @@ class TimeRulerPainter extends CustomPainter {
     final textPainter = TextPainter(textDirection: TextDirection.ltr);
 
     final secWidth = pixelsPerFrame * timebase;
-    final stepSeconds = secWidth < 40 ? 5 : 1;
+    final int stepSeconds;
+    if (secWidth < 0.8) {
+      stepSeconds = 300;
+    } else if (secWidth < 2.0) {
+      stepSeconds = 120;
+    } else if (secWidth < 6.0) {
+      stepSeconds = 30;
+    } else if (secWidth < 15.0) {
+      stepSeconds = 10;
+    } else if (secWidth < 40.0) {
+      stepSeconds = 5;
+    } else {
+      stepSeconds = 1;
+    }
     final totalSeconds = (size.width / secWidth).ceil();
 
     for (var s = 0; s <= totalSeconds; s += stepSeconds) {

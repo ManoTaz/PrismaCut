@@ -65,6 +65,7 @@ class MediaBinPanel extends StatefulWidget {
     this.onCancelImport,
     this.proxyProgressByAssetId = const {},
     this.onCancelAssetProxy,
+    this.onGenerateProxy,
     this.usageCounts = const {},
     this.width = 250,
     this.onMoveLeft,
@@ -87,6 +88,7 @@ class MediaBinPanel extends StatefulWidget {
   final ValueChanged<PendingMediaImport>? onCancelImport;
   final Map<String, double?> proxyProgressByAssetId;
   final ValueChanged<String>? onCancelAssetProxy;
+  final ValueChanged<MediaAsset>? onGenerateProxy;
   final Map<String, int> usageCounts;
   final double width;
   final VoidCallback? onMoveLeft;
@@ -643,6 +645,26 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
                         ),
                       ),
                     ],
+                    if (asset.type == MediaType.video &&
+                        asset.proxyPath != null &&
+                        File(asset.proxyPath!).existsSync()) ...[
+                      const SizedBox(width: 4),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+                        decoration: BoxDecoration(
+                          color: EditorTheme.accentGreen.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: const Text(
+                          'Proxy',
+                          style: TextStyle(
+                            fontSize: 8.5,
+                            fontWeight: FontWeight.w600,
+                            color: EditorTheme.accentGreen,
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
                 if (widget.proxyProgressByAssetId.containsKey(asset.id)) ...[
@@ -694,6 +716,31 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
                     ),
                   ),
                 ],
+                if (asset.type == MediaType.video &&
+                    asset.effectiveAudioStreams > 0 &&
+                    !isOffline) ...[
+                  const SizedBox(height: 4),
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      _buildSplitDragHandle(
+                        asset: asset,
+                        fileName: fileName,
+                        mode: MediaDragMode.videoOnly,
+                        icon: Icons.videocam_outlined,
+                        tooltip: 'Arrastar só vídeo para a timeline',
+                      ),
+                      const SizedBox(width: 4),
+                      _buildSplitDragHandle(
+                        asset: asset,
+                        fileName: fileName,
+                        mode: MediaDragMode.audioOnly,
+                        icon: Icons.audiotrack_outlined,
+                        tooltip: 'Arrastar só áudio para a timeline',
+                      ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),
@@ -711,7 +758,26 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
               ),
               onPressed: () => widget.onRelocateAsset(asset),
             )
-          else
+          else ...[
+            if (asset.type == MediaType.video &&
+                widget.onGenerateProxy != null &&
+                !widget.proxyProgressByAssetId.containsKey(asset.id))
+              IconButton(
+                tooltip: asset.proxyPath != null && File(asset.proxyPath!).existsSync()
+                    ? 'Regerar Proxy...'
+                    : 'Gerar Proxy...',
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
+                visualDensity: VisualDensity.compact,
+                icon: Icon(
+                  Icons.speed,
+                  size: 15,
+                  color: asset.proxyPath != null && File(asset.proxyPath!).existsSync()
+                      ? EditorTheme.accentGreen
+                      : EditorTheme.textSecondary,
+                ),
+                onPressed: () => widget.onGenerateProxy!(asset),
+              ),
             IconButton(
               tooltip: 'Adicionar à Timeline',
               padding: EdgeInsets.zero,
@@ -724,6 +790,7 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
               ),
               onPressed: () => widget.onAddAssetToTimeline(asset),
             ),
+          ],
           IconButton(
             tooltip: 'Remover da Media Bin',
             padding: EdgeInsets.zero,
@@ -742,6 +809,7 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
 
     return Draggable<MediaAsset>(
       data: asset,
+      dragAnchorStrategy: pointerDragAnchorStrategy,
       feedback: Material(
         color: Colors.transparent,
         child: Container(
@@ -773,6 +841,57 @@ class _MediaBinPanelState extends State<MediaBinPanel> {
       child: GestureDetector(
         onDoubleTap: () => widget.onPreviewAsset(asset),
         child: itemCard,
+      ),
+    );
+  }
+
+  Widget _buildSplitDragHandle({
+    required MediaAsset asset,
+    required String fileName,
+    required MediaDragMode mode,
+    required IconData icon,
+    required String tooltip,
+  }) {
+    final badgeLabel = mode == MediaDragMode.videoOnly ? 'Só Vídeo' : 'Só Áudio';
+    return Draggable<MediaDragPayload>(
+      data: MediaDragPayload(asset, mode: mode),
+      dragAnchorStrategy: pointerDragAnchorStrategy,
+      feedback: Material(
+        color: Colors.transparent,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: EditorTheme.accentBlue.withValues(alpha: 0.92),
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: Colors.white54),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, size: 14, color: Colors.white),
+              const SizedBox(width: 6),
+              Text(
+                '$fileName ($badgeLabel)',
+                style: const TextStyle(fontSize: 11, color: Colors.white),
+              ),
+            ],
+          ),
+        ),
+      ),
+      child: Tooltip(
+        message: tooltip,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.grab,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+            decoration: BoxDecoration(
+              color: EditorTheme.bgPanel,
+              borderRadius: BorderRadius.circular(3),
+              border: Border.all(color: EditorTheme.borderStrong),
+            ),
+            child: Icon(icon, size: 12, color: EditorTheme.textSecondary),
+          ),
+        ),
       ),
     );
   }

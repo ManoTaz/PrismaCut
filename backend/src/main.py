@@ -103,6 +103,8 @@ def _handle_media_generate_proxy(
         height=int(params.get("height", 480)),
         gop_size=int(params.get("gop_size", 15)),
         overwrite=bool(params.get("overwrite", False)),
+        speed_mode=str(params.get("speed_mode", "balanced")),
+        use_gpu=bool(params.get("use_gpu", True)),
         duration_sec=duration_sec,
         progress_callback=_emit_proxy_progress if isinstance(job_id, str) and job_id else None,
         cancel_event=job_control.cancel_event if job_control is not None else None,
@@ -146,7 +148,12 @@ def _handle_media_extract_filmstrip(params: dict[str, Any]) -> dict[str, Any]:
 def _handle_audio_waveform(params: dict[str, Any]) -> dict[str, Any]:
     sample_rate = int(params.get("sample_rate", 16000))
     samples_per_bin = int(params.get("samples_per_bin", 256))
-    samples = extract_pcm_mono(params["file_path"], sample_rate=sample_rate)
+    audio_stream_index = int(params.get("audio_stream_index", 0))
+    samples = extract_pcm_mono(
+        params["file_path"],
+        sample_rate=sample_rate,
+        audio_stream_index=audio_stream_index,
+    )
     waveform = compute_waveform_peaks(
         samples,
         sample_rate=sample_rate,
@@ -160,7 +167,12 @@ def _handle_audio_detect_silence(params: dict[str, Any]) -> dict[str, Any]:
     timebase = int(params.get("timebase", 30))
     ntsc = bool(params.get("ntsc", False))
     ripple_delete = bool(params.get("ripple_delete", True))
-    samples = extract_pcm_mono(params["file_path"], sample_rate=sample_rate)
+    audio_stream_index = int(params.get("audio_stream_index", 0))
+    samples = extract_pcm_mono(
+        params["file_path"],
+        sample_rate=sample_rate,
+        audio_stream_index=audio_stream_index,
+    )
 
     range_in_frame = params.get("range_in_frame")
     range_out_frame = params.get("range_out_frame")

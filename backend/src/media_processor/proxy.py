@@ -13,6 +13,108 @@ from .ffmpeg_locator import find_binary
 from .process_guard import run_managed, run_managed_with_progress
 
 
+_gpu_probe_lock = threading.Lock()
+_gpu_probe_done = False
+_cached_gpu_encoder: str | None = None
+
+
+def _detect_gpu_encoder(ffmpeg_bin: str) -> str | None:
+    """Detecta e valida um encoder H.264 por GPU disponível (com cache por sessão)."""
+    global _gpu_probe_done, _cached_gpu_encoder
+    with _gpu_probe_lock:
+        if _gpu_probe_done:
+            return _cached_gpu_encoder
+        try:
+            res = run_managed([ffmpeg_bin, "-hide_banner", "-encoders"], capture_output=True, text=True, check=False, timeout=5.0)
+            out = res.stdout or ""
+            candidates = ["h264_nvenc", "h264_qsv", "h264_amf", "h264_videotoolbox"]
+            for enc in candidates:
+                if enc not in out:
+                    continue
+                probe = run_managed(
+                    [
+                        ffmpeg_bin,
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=black:s=64x64:d=0.1",
+                        "-frames:v",
+                        "1",
+                        "-c:v",
+                        enc,
+                        "-f",
+                        "null",
+                        "-",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5.0,
+                )
+                if probe.returncode == 0:
+                    _cached_gpu_encoder = enc
+                    break
+        except Exception:  # noqa: BLE001
+            _cached_gpu_encoder = None
+        finally:
+            _gpu_probe_done = True
+        return _cached_gpu_encoder
+
+
+def _build_proxy_cmd(
+    ffmpeg_bin: str,
+    src: Path,
+    tmp_path: Path,
+    *,
+    height: int,
+    gop_size: int,
+    threads: int,
+    gpu_encoder: str | None,
+    use_progress: bool,
+) -> list[str]:
+    cmd: list[str] = [ffmpeg_bin, "-y"]
+    if gpu_encoder is not None:
+        cmd.extend(["-hwaccel", "auto"])
+    else:
+        cmd.extend(["-threads", str(threads)])
+
+    cmd.extend([
+        "-i",
+        str(src),
+        "-vf",
+        f"scale=-2:'min(ih,{height})'",
+        "-pix_fmt",
+        "yuv420p",
+    ])
+
+    if gpu_encoder == "h264_nvenc":
+        cmd.extend(["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-rc", "constqp", "-qp", "28"])
+    elif gpu_encoder == "h264_qsv":
+        cmd.extend(["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "28"])
+    elif gpu_encoder == "h264_amf":
+        cmd.extend(["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"])
+    elif gpu_encoder == "h264_videotoolbox":
+        cmd.extend(["-c:v", "h264_videotoolbox", "-realtime", "true", "-q:v", "55"])
+    else:
+        cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "fastdecode", "-crf", "28"])
+
+    cmd.extend([
+        "-g",
+        str(gop_size),
+        "-keyint_min",
+        str(gop_size),
+        "-an",
+        "-movflags",
+        "+faststart",
+    ])
+    if use_progress:
+        cmd.extend(["-progress", "pipe:1", "-nostats"])
+    cmd.append(str(tmp_path))
+    return cmd
+
+
 class ProxyCancelledError(RuntimeError):
     """Erro lançado quando a geração de proxy é cancelada pelo usuário."""
 
@@ -28,6 +130,8 @@ def generate_proxy(
     height: int = 480,
     gop_size: int = 15,
     overwrite: bool = False,
+    speed_mode: str = "balanced",
+    use_gpu: bool = True,
     duration_sec: float | None = None,
     progress_callback: Callable[[float], None] | None = None,
     cancel_event: threading.Event | None = None,
@@ -49,45 +153,30 @@ def generate_proxy(
     tmp_path.unlink(missing_ok=True)
 
     ffmpeg_bin = find_binary("ffmpeg")
-    threads = max(2, min(4, (os.cpu_count() or 4) // 2))
-    cmd = [
-        ffmpeg_bin,
-        "-y",
-        "-threads",
-        str(threads),
-        "-i",
-        str(src),
-        "-vf",
-        f"scale=-2:'min(ih,{height})'",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-tune",
-        "fastdecode",
-        "-crf",
-        "28",
-        "-g",
-        str(gop_size),
-        "-keyint_min",
-        str(gop_size),
-        "-an",
-        "-movflags",
-        "+faststart",
-    ]
+    cpu_count = os.cpu_count() or 4
+    if speed_mode == "turbo":
+        # Modo Turbo sensato: ~75% dos núcleos (teto 8) para não travar o sistema
+        threads = max(2, min(8, (cpu_count * 3) // 4))
+    else:
+        threads = max(2, min(4, cpu_count // 2))
+
+    gpu_encoder = _detect_gpu_encoder(ffmpeg_bin) if use_gpu else None
     use_progress = (
         (progress_callback is not None and duration_sec is not None and duration_sec > 0.0)
         or cancel_event is not None
     )
-    if use_progress:
-        cmd.extend(["-progress", "pipe:1", "-nostats"])
-    cmd.append(str(tmp_path))
 
-    try:
-        if cancel_event is not None and cancel_event.is_set():
-            raise ProxyCancelledError("Geração de proxy cancelada.")
+    def _run_attempt(enc: str | None) -> None:
+        cmd = _build_proxy_cmd(
+            ffmpeg_bin,
+            src,
+            tmp_path,
+            height=height,
+            gop_size=gop_size,
+            threads=threads,
+            gpu_encoder=enc,
+            use_progress=use_progress,
+        )
         if use_progress:
             last_pct = -0.02
 
@@ -116,6 +205,19 @@ def generate_proxy(
                 progress_callback(1.0)
         else:
             run_managed(cmd, capture_output=True, text=True, check=True)
+
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise ProxyCancelledError("Geração de proxy cancelada.")
+        try:
+            _run_attempt(gpu_encoder)
+        except ProxyCancelledError:
+            raise
+        except Exception:
+            if gpu_encoder is None or (cancel_event is not None and cancel_event.is_set()):
+                raise
+            tmp_path.unlink(missing_ok=True)
+            _run_attempt(None)
         tmp_path.replace(out_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -161,9 +263,9 @@ def extract_filmstrip(
     duration_sec: float,
     height: int = 72,
     interval_sec: float = 2.0,
-    max_frames: int = 24,
+    max_frames: int = 48,
 ) -> list[dict[str, object]]:
-    """Extrai miniaturas espaçadas em uma única passada do FFmpeg para preview na timeline."""
+    """Extrai miniaturas espaçadas para preview na timeline (fast-seek em vídeos longos)."""
     src = Path(input_path)
     if not src.is_file():
         raise FileNotFoundError(f"Arquivo de entrada não encontrado: {src}")
@@ -180,19 +282,41 @@ def extract_filmstrip(
     existing = sorted(dst_dir.glob("thumb_*.jpg"))
     if not existing:
         ffmpeg_bin = find_binary("ffmpeg")
-        pattern = str(dst_dir / "thumb_%04d.jpg")
-        cmd = [
-            ffmpeg_bin,
-            "-y",
-            "-i",
-            str(src),
-            "-vf",
-            f"fps=1/{step:.4f},scale=-2:{height}",
-            "-q:v",
-            "6",
-            pattern,
-        ]
-        run_managed(cmd, capture_output=True, text=True, check=True)
+        if safe_dur > 30.0:
+            count = min(max_frames, max(1, int(safe_dur / step)))
+            for idx in range(count):
+                ts = min(safe_dur - 0.1, idx * step)
+                out_frame = dst_dir / f"thumb_{idx + 1:04d}.jpg"
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    f"{max(0.0, ts):.3f}",
+                    "-i",
+                    str(src),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    f"scale=-2:{height}",
+                    "-q:v",
+                    "6",
+                    str(out_frame),
+                ]
+                run_managed(cmd, capture_output=True, text=True, check=False)
+        else:
+            pattern = str(dst_dir / "thumb_%04d.jpg")
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src),
+                "-vf",
+                f"fps=1/{step:.4f},scale=-2:{height}",
+                "-q:v",
+                "6",
+                pattern,
+            ]
+            run_managed(cmd, capture_output=True, text=True, check=True)
         existing = sorted(dst_dir.glob("thumb_*.jpg"))
 
     return [

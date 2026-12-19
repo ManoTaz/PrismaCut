@@ -287,6 +287,7 @@ class TimelineController extends ChangeNotifier {
     required int startFrame,
     required int inFrame,
     required int outFrame,
+    MediaDragMode mode = MediaDragMode.both,
   }) {
     final safeStart = math.max(0, startFrame);
     final safeIn = inFrame.clamp(0, math.max(0, asset.durationFrames - 1)).toInt();
@@ -298,10 +299,29 @@ class TimelineController extends ChangeNotifier {
     var aTracks = List<Track>.from(sequence.audioTracks);
 
     if (asset.type == MediaType.video) {
-      final hasAudio = (asset.channels ?? 0) > 0;
-      final vClipId = _nextId('vc');
-      final aClipId = hasAudio ? _nextId('ac') : null;
-      if (vTracks.isNotEmpty && !vTracks[0].locked) {
+      final includeVideo = mode != MediaDragMode.audioOnly;
+      final includeAudio = mode != MediaDragMode.videoOnly;
+      final streamCount = includeAudio ? asset.effectiveAudioStreams : 0;
+      final hasAudio = streamCount > 0 && aTracks.any((t) => !t.locked);
+      final vClipId = includeVideo ? _nextId('vc') : null;
+      final groupId = (hasAudio && (streamCount > 1 || includeVideo))
+          ? (streamCount > 1 ? _nextId('grp') : null)
+          : null;
+
+      final audioIds = hasAudio
+          ? _appendAudioStreamClips(
+              aTracks,
+              asset,
+              startFrame: safeStart,
+              inFrame: safeIn,
+              outFrame: safeOut,
+              streamCount: streamCount,
+              primaryVideoClipId: vClipId,
+              linkGroupId: groupId,
+            )
+          : const <String>[];
+
+      if (includeVideo && vClipId != null && vTracks.isNotEmpty && !vTracks[0].locked) {
         vTracks[0] = _withAddedClip(
           vTracks[0],
           Clip(
@@ -311,28 +331,14 @@ class TimelineController extends ChangeNotifier {
             endFrame: safeStart + dur,
             inFrame: safeIn,
             outFrame: safeOut,
-            linkedClipId: aClipId,
+            linkedClipId: audioIds.isNotEmpty ? audioIds.first : null,
+            linkGroupId: groupId,
           ),
         );
       }
-      if (hasAudio && aClipId != null && aTracks.isNotEmpty && !aTracks[0].locked) {
-        aTracks[0] = _withAddedClip(
-          aTracks[0],
-          Clip(
-            id: aClipId,
-            assetId: asset.id,
-            startFrame: safeStart,
-            endFrame: safeStart + dur,
-            inFrame: safeIn,
-            outFrame: safeOut,
-            linkedClipId: vClipId,
-          ),
-        );
-      }
-      _selectedClipIds
-        ..clear()
-        ..add(vClipId);
-      if (aClipId != null) _selectedClipIds.add(aClipId);
+      _selectedClipIds.clear();
+      if (vClipId != null) _selectedClipIds.add(vClipId);
+      _selectedClipIds.addAll(audioIds);
     } else if (asset.type == MediaType.image) {
       final targetIdx = vTracks.length > 1 ? 1 : 0;
       if (vTracks.isNotEmpty && !vTracks[targetIdx].locked) {
@@ -377,7 +383,7 @@ class TimelineController extends ChangeNotifier {
   }
 
   void setZoom(double pixelsPerFrame) {
-    _zoomPixelsPerFrame = pixelsPerFrame.clamp(0.25, 16.0);
+    _zoomPixelsPerFrame = pixelsPerFrame.clamp(0.005, 16.0);
     notifyListeners();
   }
 
@@ -980,6 +986,7 @@ class TimelineController extends ChangeNotifier {
                   fpsDen: a.fpsDen,
                   sampleRate: a.sampleRate,
                   channels: a.channels,
+                  audioStreams: a.audioStreams,
                   durationFrames: a.durationFrames,
                 )
               : a)
@@ -1008,6 +1015,7 @@ class TimelineController extends ChangeNotifier {
                   fpsDen: a.fpsDen,
                   sampleRate: a.sampleRate,
                   channels: a.channels,
+                  audioStreams: a.audioStreams,
                   durationFrames: a.durationFrames,
                 )
               : a)
@@ -1157,7 +1165,18 @@ class TimelineController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void registerAsset(MediaAsset asset, {WaveformPeaks? waveform}) {
+  static String waveformKey(String assetId, [int audioStreamIndex = 0]) =>
+      audioStreamIndex <= 0 ? assetId : '$assetId#a$audioStreamIndex';
+
+  WaveformPeaks? waveformForClip(Clip clip) =>
+      _waveforms[waveformKey(clip.assetId, clip.audioStreamIndex)] ??
+      (clip.audioStreamIndex == 0 ? _waveforms[clip.assetId] : null);
+
+  void registerAsset(
+    MediaAsset asset, {
+    WaveformPeaks? waveform,
+    int audioStreamIndex = 0,
+  }) {
     final exists = _project.assets.any((a) => a.id == asset.id);
     if (!exists) {
       _project = Project(
@@ -1168,7 +1187,7 @@ class TimelineController extends ChangeNotifier {
       );
     }
     if (waveform != null) {
-      _waveforms[asset.id] = waveform;
+      _waveforms[waveformKey(asset.id, audioStreamIndex)] = waveform;
     }
     notifyListeners();
   }
@@ -1427,8 +1446,8 @@ class TimelineController extends ChangeNotifier {
     );
   }
 
-  void setWaveform(String assetId, WaveformPeaks waveform) {
-    _waveforms[assetId] = waveform;
+  void setWaveform(String assetId, WaveformPeaks waveform, {int audioStreamIndex = 0}) {
+    _waveforms[waveformKey(assetId, audioStreamIndex)] = waveform;
     notifyListeners();
   }
 
@@ -1516,6 +1535,86 @@ class TimelineController extends ChangeNotifier {
     ));
   }
 
+  bool _trackHasOverlap(Track track, int start, int end) {
+    return track.clips.any((c) => c.startFrame < end && c.endFrame > start);
+  }
+
+  int _resolveFreeVideoTrackIndex(
+    List<Track> vTracks,
+    int preferredIdx,
+    int start,
+    int end,
+  ) {
+    final safeStartIdx = preferredIdx.clamp(0, vTracks.length);
+    for (var i = safeStartIdx; i < vTracks.length; i++) {
+      if (!vTracks[i].locked && !_trackHasOverlap(vTracks[i], start, end)) {
+        return i;
+      }
+    }
+    final idx = vTracks.length;
+    vTracks.add(Track(id: _nextId('vt'), index: idx, name: 'V${idx + 1}'));
+    return idx;
+  }
+
+  List<String> _appendAudioStreamClips(
+    List<Track> aTracks,
+    MediaAsset asset, {
+    required int startFrame,
+    required int streamCount,
+    int? inFrame,
+    int? outFrame,
+    int preferredStartTrackIdx = 0,
+    String? primaryVideoClipId,
+    String? linkGroupId,
+    bool avoidOverlap = false,
+  }) {
+    if (streamCount <= 0) return const [];
+    final safeIn = inFrame ?? 0;
+    final safeOut = outFrame ?? asset.durationFrames;
+    final dur = safeOut - safeIn;
+    final endFrame = startFrame + dur;
+    final targetIndices = <int>[];
+    final clampedPref = preferredStartTrackIdx.clamp(0, aTracks.length);
+    bool isEligible(int i) =>
+        !aTracks[i].locked &&
+        !targetIndices.contains(i) &&
+        (!avoidOverlap || !_trackHasOverlap(aTracks[i], startFrame, endFrame));
+
+    for (var i = clampedPref; i < aTracks.length && targetIndices.length < streamCount; i++) {
+      if (isEligible(i)) targetIndices.add(i);
+    }
+    for (var i = 0; i < clampedPref && targetIndices.length < streamCount; i++) {
+      if (isEligible(i)) targetIndices.add(i);
+    }
+    while (targetIndices.length < streamCount) {
+      final idx = aTracks.length;
+      aTracks.add(Track(id: _nextId('at'), index: idx, name: 'A${idx + 1}'));
+      targetIndices.add(idx);
+    }
+
+    final createdIds = <String>[];
+    for (var sIdx = 0; sIdx < streamCount; sIdx++) {
+      final aClipId = _nextId('ac');
+      createdIds.add(aClipId);
+      final tIdx = targetIndices[sIdx];
+      aTracks[tIdx] = _withAddedClip(
+        aTracks[tIdx],
+        Clip(
+          id: aClipId,
+          assetId: asset.id,
+          startFrame: startFrame,
+          endFrame: startFrame + dur,
+          inFrame: safeIn,
+          outFrame: safeOut,
+          audioStreamIndex: sIdx,
+          linkedClipId: sIdx == 0 ? primaryVideoClipId : null,
+          linkGroupId: linkGroupId,
+        ),
+      );
+    }
+    return createdIds;
+  }
+
   void addAssetToTimeline(MediaAsset asset, {int startFrame = 0}) {
     var vTracks = List<Track>.from(sequence.videoTracks);
     var aTracks = List<Track>.from(sequence.audioTracks);
@@ -1523,12 +1622,23 @@ class TimelineController extends ChangeNotifier {
     if (asset.type == MediaType.video) {
       final targetV = vTracks.indexWhere((t) => !t.locked);
       if (targetV == -1) return;
-      final targetA = aTracks.indexWhere((t) => !t.locked);
-      final hasAudio = (asset.channels ?? 0) > 0 && targetA != -1;
+      final streamCount = asset.effectiveAudioStreams;
+      final hasAudio = streamCount > 0 && aTracks.any((t) => !t.locked);
       final vClipId = _nextId('vc');
-      final aClipId = hasAudio ? _nextId('ac') : null;
+      final groupId = (hasAudio && streamCount > 1) ? _nextId('grp') : null;
 
       _pushUndo();
+      final audioIds = hasAudio
+          ? _appendAudioStreamClips(
+              aTracks,
+              asset,
+              startFrame: startFrame,
+              streamCount: streamCount,
+              primaryVideoClipId: vClipId,
+              linkGroupId: groupId,
+            )
+          : const <String>[];
+
       final vClip = Clip(
         id: vClipId,
         assetId: asset.id,
@@ -1536,26 +1646,15 @@ class TimelineController extends ChangeNotifier {
         endFrame: startFrame + asset.durationFrames,
         inFrame: 0,
         outFrame: asset.durationFrames,
-        linkedClipId: aClipId,
+        linkedClipId: audioIds.isNotEmpty ? audioIds.first : null,
+        linkGroupId: groupId,
       );
       vTracks[targetV] = _withAddedClip(vTracks[targetV], vClip);
 
-      if (hasAudio && aClipId != null) {
-        final aClip = Clip(
-          id: aClipId,
-          assetId: asset.id,
-          startFrame: startFrame,
-          endFrame: startFrame + asset.durationFrames,
-          inFrame: 0,
-          outFrame: asset.durationFrames,
-          linkedClipId: vClipId,
-        );
-        aTracks[targetA] = _withAddedClip(aTracks[targetA], aClip);
-      }
       _selectedClipIds
         ..clear()
-        ..add(vClipId);
-      if (aClipId != null) _selectedClipIds.add(aClipId);
+        ..add(vClipId)
+        ..addAll(audioIds);
     } else if (asset.type == MediaType.image) {
       var targetIdx = vTracks.length > 1 && !vTracks[1].locked ? 1 : vTracks.indexWhere((t) => !t.locked);
       if (targetIdx == -1) return;
@@ -1573,21 +1672,22 @@ class TimelineController extends ChangeNotifier {
         ..clear()
         ..add(iClip.id);
     } else if (asset.type == MediaType.audio && aTracks.isNotEmpty) {
-      final targetA = aTracks.indexWhere((t) => !t.locked);
-      if (targetA == -1) return;
+      final firstUnlocked = aTracks.indexWhere((t) => !t.locked);
+      if (firstUnlocked == -1) return;
+      final streamCount = math.max(1, asset.effectiveAudioStreams);
+      final groupId = streamCount > 1 ? _nextId('grp') : null;
       _pushUndo();
-      final aClip = Clip(
-        id: _nextId('ac'),
-        assetId: asset.id,
+      final audioIds = _appendAudioStreamClips(
+        aTracks,
+        asset,
         startFrame: startFrame,
-        endFrame: startFrame + asset.durationFrames,
-        inFrame: 0,
-        outFrame: asset.durationFrames,
+        streamCount: streamCount,
+        preferredStartTrackIdx: firstUnlocked,
+        linkGroupId: groupId,
       );
-      aTracks[targetA] = _withAddedClip(aTracks[targetA], aClip);
       _selectedClipIds
         ..clear()
-        ..add(aClip.id);
+        ..addAll(audioIds);
     } else {
       return;
     }
@@ -1609,63 +1709,107 @@ class TimelineController extends ChangeNotifier {
     required int startFrame,
     required String targetTrackId,
     required bool targetIsVideo,
+    MediaDragMode mode = MediaDragMode.both,
   }) {
     final safeStart = snapFrame(startFrame, clipDuration: asset.durationFrames);
+    final safeEnd = safeStart + asset.durationFrames;
     var vTracks = List<Track>.from(sequence.videoTracks);
     var aTracks = List<Track>.from(sequence.audioTracks);
+    final createNewTrack = targetTrackId == '__new_track__';
 
-    if (asset.type == MediaType.video && targetIsVideo) {
-      if (vTracks.isEmpty) return;
-      final vIdx = vTracks.indexWhere((t) => t.id == targetTrackId);
-      final targetV = vIdx >= 0 ? vIdx : 0;
-      if (vTracks[targetV].locked) return;
-      final targetA = aTracks.isEmpty ? -1 : math.min(targetV, aTracks.length - 1);
-      final hasAudio = (asset.channels ?? 0) > 0 && targetA >= 0 && !aTracks[targetA].locked;
+    if (asset.type == MediaType.video && targetIsVideo && mode != MediaDragMode.audioOnly) {
+      final int targetV;
+      if (createNewTrack || vTracks.isEmpty) {
+        final idx = vTracks.length;
+        vTracks.add(Track(id: _nextId('vt'), index: idx, name: 'V${idx + 1}'));
+        targetV = idx;
+      } else {
+        final vIdx = vTracks.indexWhere((t) => t.id == targetTrackId);
+        final prefV = vIdx >= 0 ? vIdx : 0;
+        if (vTracks[prefV].locked) return;
+        targetV = _resolveFreeVideoTrackIndex(vTracks, prefV, safeStart, safeEnd);
+      }
+
+      final preferredA = aTracks.isEmpty ? 0 : math.min(targetV, aTracks.length - 1);
+      final streamCount = mode == MediaDragMode.videoOnly ? 0 : asset.effectiveAudioStreams;
+      final hasAudio = streamCount > 0 && aTracks.any((t) => !t.locked);
       final vClipId = _nextId('vc');
-      final aClipId = hasAudio ? _nextId('ac') : null;
+      final groupId = (hasAudio && streamCount > 1) ? _nextId('grp') : null;
 
       _pushUndo();
+      final audioIds = hasAudio
+          ? _appendAudioStreamClips(
+              aTracks,
+              asset,
+              startFrame: safeStart,
+              streamCount: streamCount,
+              preferredStartTrackIdx: preferredA,
+              primaryVideoClipId: vClipId,
+              linkGroupId: groupId,
+              avoidOverlap: true,
+            )
+          : const <String>[];
       vTracks[targetV] = _withAddedClip(
         vTracks[targetV],
         Clip(
           id: vClipId,
           assetId: asset.id,
           startFrame: safeStart,
-          endFrame: safeStart + asset.durationFrames,
+          endFrame: safeEnd,
           inFrame: 0,
           outFrame: asset.durationFrames,
-          linkedClipId: aClipId,
+          linkedClipId: audioIds.isNotEmpty ? audioIds.first : null,
+          linkGroupId: groupId,
         ),
       );
-      if (hasAudio && aClipId != null) {
-        aTracks[targetA] = _withAddedClip(
-          aTracks[targetA],
-          Clip(
-            id: aClipId,
-            assetId: asset.id,
-            startFrame: safeStart,
-            endFrame: safeStart + asset.durationFrames,
-            inFrame: 0,
-            outFrame: asset.durationFrames,
-            linkedClipId: vClipId,
-          ),
-        );
-      }
       _selectedClipIds
         ..clear()
-        ..add(vClipId);
-      if (aClipId != null) _selectedClipIds.add(aClipId);
+        ..add(vClipId)
+        ..addAll(audioIds);
+    } else if (asset.type == MediaType.video && !targetIsVideo && mode == MediaDragMode.audioOnly) {
+      final int targetA;
+      if (createNewTrack || aTracks.isEmpty) {
+        final idx = aTracks.length;
+        aTracks.add(Track(id: _nextId('at'), index: idx, name: 'A${idx + 1}'));
+        targetA = idx;
+      } else {
+        final aIdx = aTracks.indexWhere((t) => t.id == targetTrackId);
+        targetA = aIdx >= 0 ? aIdx : 0;
+        if (aTracks[targetA].locked) return;
+      }
+      final streamCount = math.max(1, asset.effectiveAudioStreams);
+      final groupId = streamCount > 1 ? _nextId('grp') : null;
+      _pushUndo();
+      final audioIds = _appendAudioStreamClips(
+        aTracks,
+        asset,
+        startFrame: safeStart,
+        streamCount: streamCount,
+        preferredStartTrackIdx: targetA,
+        linkGroupId: groupId,
+        avoidOverlap: true,
+      );
+      _selectedClipIds
+        ..clear()
+        ..addAll(audioIds);
     } else if (asset.type == MediaType.image && targetIsVideo) {
-      if (vTracks.isEmpty) return;
-      final vIdx = vTracks.indexWhere((t) => t.id == targetTrackId);
-      final targetV = vIdx >= 0 ? vIdx : 0;
-      if (vTracks[targetV].locked) return;
+      final int targetV;
+      if (createNewTrack || vTracks.isEmpty) {
+        final idx = vTracks.length;
+        vTracks.add(Track(id: _nextId('vt'), index: idx, name: 'V${idx + 1}'));
+        targetV = idx;
+      } else {
+        final vIdx = vTracks.indexWhere((t) => t.id == targetTrackId);
+        final prefV = vIdx >= 0 ? vIdx : 0;
+        if (vTracks[prefV].locked) return;
+        targetV = _resolveFreeVideoTrackIndex(vTracks, prefV, safeStart, safeEnd);
+      }
       _pushUndo();
       final iClip = Clip(
         id: _nextId('ic'),
         assetId: asset.id,
         startFrame: safeStart,
-        endFrame: safeStart + asset.durationFrames,
+        endFrame: safeEnd,
         inFrame: 0,
         outFrame: asset.durationFrames,
       );
@@ -1673,28 +1817,224 @@ class TimelineController extends ChangeNotifier {
       _selectedClipIds
         ..clear()
         ..add(iClip.id);
-    } else if (asset.type == MediaType.audio && !targetIsVideo && aTracks.isNotEmpty) {
-      final aIdx = aTracks.indexWhere((t) => t.id == targetTrackId);
-      final targetA = aIdx >= 0 ? aIdx : 0;
-      if (aTracks[targetA].locked) return;
+    } else if (asset.type == MediaType.audio && !targetIsVideo) {
+      final int targetA;
+      if (createNewTrack || aTracks.isEmpty) {
+        final idx = aTracks.length;
+        aTracks.add(Track(id: _nextId('at'), index: idx, name: 'A${idx + 1}'));
+        targetA = idx;
+      } else {
+        final aIdx = aTracks.indexWhere((t) => t.id == targetTrackId);
+        targetA = aIdx >= 0 ? aIdx : 0;
+        if (aTracks[targetA].locked) return;
+      }
+      final streamCount = math.max(1, asset.effectiveAudioStreams);
+      final groupId = streamCount > 1 ? _nextId('grp') : null;
       _pushUndo();
-      final aClip = Clip(
-        id: _nextId('ac'),
-        assetId: asset.id,
+      final audioIds = _appendAudioStreamClips(
+        aTracks,
+        asset,
         startFrame: safeStart,
-        endFrame: safeStart + asset.durationFrames,
-        inFrame: 0,
-        outFrame: asset.durationFrames,
+        streamCount: streamCount,
+        preferredStartTrackIdx: targetA,
+        linkGroupId: groupId,
+        avoidOverlap: true,
       );
-      aTracks[targetA] = _withAddedClip(aTracks[targetA], aClip);
       _selectedClipIds
         ..clear()
-        ..add(aClip.id);
+        ..addAll(audioIds);
     } else {
-      if (isTrackLocked(targetTrackId, isVideo: targetIsVideo)) return;
+      if (!createNewTrack && isTrackLocked(targetTrackId, isVideo: targetIsVideo)) return;
       addAssetToTimeline(asset, startFrame: safeStart);
       return;
     }
+
+    _replaceSequence(Sequence(
+      name: sequence.name,
+      timebase: sequence.timebase,
+      ntsc: sequence.ntsc,
+      width: sequence.width,
+      height: sequence.height,
+      videoTracks: vTracks,
+      audioTracks: aTracks,
+    ));
+  }
+
+  /// Substitui um clipe existente na timeline por outro asset (ex: Alt + Arrastar do Media Bin).
+  ///
+  /// - Se o novo asset for mais curto, deixa o espaço vazio restante.
+  /// - Se o novo asset for mais longo, empurra para frente todos os clipes que começam
+  ///   a partir do fim do clipe antigo em todas as faixas (vídeo e áudio).
+  /// - Se o clipe de vídeo não tinha áudio e o novo vídeo possuir áudio (em modo `both`),
+  ///   adiciona o áudio em uma faixa segura (sem sobrescrever clipes existentes).
+  void replaceClipWithAsset(
+    String targetClipId,
+    MediaAsset asset, {
+    MediaDragMode mode = MediaDragMode.both,
+  }) {
+    final loc = _findClipLocation(targetClipId);
+    if (loc == null || loc.track.locked || asset.durationFrames <= 0) return;
+
+    final targetIsVideo = loc.isVideo;
+    final oldClip = loc.clip;
+
+    // Validação de compatibilidade entre o clipe alvo e o payload arrastado
+    if (targetIsVideo) {
+      if (mode == MediaDragMode.audioOnly) return;
+      if (asset.type != MediaType.video && asset.type != MediaType.image) return;
+    } else {
+      if (mode == MediaDragMode.videoOnly) return;
+      if (asset.effectiveAudioStreams <= 0) return;
+    }
+
+    final oldStart = oldClip.startFrame;
+    final oldEnd = oldClip.endFrame;
+    final newDuration = asset.durationFrames;
+    final newEnd = oldStart + newDuration;
+    final delta = newDuration - oldClip.durationFrames;
+
+    var vTracks = List<Track>.from(sequence.videoTracks);
+    var aTracks = List<Track>.from(sequence.audioTracks);
+
+    // Coleta clipes de áudio vinculados ao clipe de vídeo alvo (quando substituindo A/V completo)
+    final replaceLinkedAudio =
+        targetIsVideo && mode == MediaDragMode.both && asset.type == MediaType.video;
+    final linkedAudioIds = <String>{};
+    int? preferredAudioTrackIdx;
+    if (replaceLinkedAudio) {
+      for (var i = 0; i < aTracks.length; i++) {
+        final track = aTracks[i];
+        if (track.locked) continue;
+        for (final c in track.clips) {
+          final isLinkedById = oldClip.linkedClipId == c.id || c.linkedClipId == oldClip.id;
+          final isLinkedByGroup =
+              oldClip.linkGroupId != null && c.linkGroupId == oldClip.linkGroupId;
+          if (isLinkedById || isLinkedByGroup) {
+            linkedAudioIds.add(c.id);
+            preferredAudioTrackIdx ??= i;
+          }
+        }
+      }
+    }
+
+    _pushUndo();
+
+    // Se o novo arquivo for maior, empurra tudo o que estava à frente (>= oldEnd) em todas as faixas
+    if (delta > 0) {
+      List<Track> shiftTracks(List<Track> tracks) {
+        return tracks.map((t) {
+          var changed = false;
+          final shiftedClips = t.clips.map((c) {
+            if (c.id == oldClip.id || linkedAudioIds.contains(c.id)) {
+              return c;
+            }
+            if (c.startFrame >= oldEnd) {
+              changed = true;
+              return c.copyWith(
+                startFrame: c.startFrame + delta,
+                endFrame: c.endFrame + delta,
+              );
+            }
+            return c;
+          }).toList();
+          return changed ? _copyTrack(t, clips: shiftedClips) : t;
+        }).toList();
+      }
+
+      vTracks = shiftTracks(vTracks);
+      aTracks = shiftTracks(aTracks);
+    }
+
+    // Remove os clipes de áudio vinculados antigos (se estiver substituindo A/V completo)
+    if (linkedAudioIds.isNotEmpty) {
+      aTracks = aTracks.map((t) {
+        if (!t.clips.any((c) => linkedAudioIds.contains(c.id))) return t;
+        return _copyTrack(
+          t,
+          clips: t.clips.where((c) => !linkedAudioIds.contains(c.id)).toList(),
+        );
+      }).toList();
+    } else if (targetIsVideo && oldClip.linkedClipId != null) {
+      // Substituição apenas do vídeo: remove vínculo unilateral residual no áudio antigo
+      aTracks = aTracks.map((t) {
+        if (!t.clips.any((c) => c.linkedClipId == oldClip.id)) return t;
+        return _copyTrack(
+          t,
+          clips: t.clips
+              .map((c) => c.linkedClipId == oldClip.id ? c.copyWith(clearLinkedClip: true) : c)
+              .toList(),
+        );
+      }).toList();
+    }
+
+    final newSelectedIds = <String>[oldClip.id];
+
+    if (targetIsVideo) {
+      final vIdx = vTracks.indexWhere((t) => t.id == loc.track.id);
+      if (vIdx < 0) return;
+
+      final streamCount = (mode == MediaDragMode.both && asset.type == MediaType.video)
+          ? asset.effectiveAudioStreams
+          : 0;
+      final groupId = streamCount > 1 ? _nextId('grp') : null;
+
+      final audioIds = streamCount > 0
+          ? _appendAudioStreamClips(
+              aTracks,
+              asset,
+              startFrame: oldStart,
+              streamCount: streamCount,
+              preferredStartTrackIdx:
+                  preferredAudioTrackIdx ?? (aTracks.isEmpty ? 0 : math.min(vIdx, aTracks.length - 1)),
+              primaryVideoClipId: oldClip.id,
+              linkGroupId: groupId,
+              avoidOverlap: true,
+            )
+          : const <String>[];
+
+      final updatedVideoClip = oldClip.copyWith(
+        assetId: asset.id,
+        startFrame: oldStart,
+        endFrame: newEnd,
+        inFrame: 0,
+        outFrame: newDuration,
+        linkedClipId: audioIds.isNotEmpty ? audioIds.first : null,
+        clearLinkedClip: audioIds.isEmpty,
+        linkGroupId: groupId,
+        clearLinkGroup: groupId == null,
+      );
+
+      final updatedClips = vTracks[vIdx].clips
+          .map((c) => c.id == oldClip.id ? updatedVideoClip : c)
+          .toList()
+        ..sort((a, b) => a.startFrame.compareTo(b.startFrame));
+      vTracks[vIdx] = _copyTrack(vTracks[vIdx], clips: updatedClips);
+      newSelectedIds.addAll(audioIds);
+    } else {
+      final aIdx = aTracks.indexWhere((t) => t.id == loc.track.id);
+      if (aIdx < 0) return;
+
+      final safeStreamIdx =
+          oldClip.audioStreamIndex < asset.effectiveAudioStreams ? oldClip.audioStreamIndex : 0;
+      final updatedAudioClip = oldClip.copyWith(
+        assetId: asset.id,
+        startFrame: oldStart,
+        endFrame: newEnd,
+        inFrame: 0,
+        outFrame: newDuration,
+        audioStreamIndex: safeStreamIdx,
+      );
+
+      final updatedClips = aTracks[aIdx].clips
+          .map((c) => c.id == oldClip.id ? updatedAudioClip : c)
+          .toList()
+        ..sort((a, b) => a.startFrame.compareTo(b.startFrame));
+      aTracks[aIdx] = _copyTrack(aTracks[aIdx], clips: updatedClips);
+    }
+
+    _selectedClipIds
+      ..clear()
+      ..addAll(newSelectedIds);
 
     _replaceSequence(Sequence(
       name: sequence.name,
@@ -1713,15 +2053,21 @@ class TimelineController extends ChangeNotifier {
     required int newStartFrame,
     String? targetTrackId,
     bool? targetIsVideo,
+    bool duplicate = false,
   }) {
     final loc = _findClipLocation(clipId);
     if (loc == null || loc.track.locked) return;
 
+    final createNewTrack = targetTrackId == '__new_track__' && targetIsVideo == loc.isVideo;
+    var resolvedTargetTrackId = targetTrackId;
     final changingTrack =
-        targetTrackId != null && targetIsVideo == loc.isVideo && targetTrackId != loc.track.id;
-    if (targetTrackId != null &&
+        resolvedTargetTrackId != null &&
         targetIsVideo == loc.isVideo &&
-        isTrackLocked(targetTrackId, isVideo: loc.isVideo)) {
+        resolvedTargetTrackId != loc.track.id;
+    if (!createNewTrack &&
+        resolvedTargetTrackId != null &&
+        targetIsVideo == loc.isVideo &&
+        isTrackLocked(resolvedTargetTrackId, isVideo: loc.isVideo)) {
       return;
     }
 
@@ -1735,7 +2081,7 @@ class TimelineController extends ChangeNotifier {
 
     final snappedStart = snapFrame(
       newStartFrame,
-      excludeClipIds: clusterIds,
+      excludeClipIds: duplicate ? const <String>{} : clusterIds,
       clipDuration: loc.clip.durationFrames,
       updateGuide: true,
     );
@@ -1753,6 +2099,35 @@ class TimelineController extends ChangeNotifier {
 
     _pushUndo();
     final shiftedByTrack = <String, List<Clip>>{};
+    final newIdByOldId = duplicate
+        ? {for (final id in clusterIds) id: _nextId('c')}
+        : const <String, String>{};
+    final newGroupByOldGroup = <String, String>{};
+    if (duplicate) {
+      for (final id in clusterIds) {
+        final c = _findClip(id);
+        final g = c?.linkGroupId;
+        if (g != null && !newGroupByOldGroup.containsKey(g)) {
+          newGroupByOldGroup[g] = _nextId('lg');
+        }
+      }
+    }
+
+    var vTracks = List<Track>.from(sequence.videoTracks);
+    var aTracks = List<Track>.from(sequence.audioTracks);
+    if (createNewTrack) {
+      if (loc.isVideo) {
+        final idx = vTracks.length;
+        final created = Track(id: _nextId('vt'), index: idx, name: 'V${idx + 1}');
+        vTracks.add(created);
+        resolvedTargetTrackId = created.id;
+      } else {
+        final idx = aTracks.length;
+        final created = Track(id: _nextId('at'), index: idx, name: 'A${idx + 1}');
+        aTracks.add(created);
+        resolvedTargetTrackId = created.id;
+      }
+    }
 
     List<Track> shiftTracks(List<Track> tracks) {
       return tracks.map((t) {
@@ -1760,12 +2135,29 @@ class TimelineController extends ChangeNotifier {
         final kept = <Clip>[];
         for (final c in t.clips) {
           if (clusterIds.contains(c.id)) {
-            final shifted = c.copyWith(
-              startFrame: c.startFrame + delta,
-              endFrame: c.endFrame + delta,
-            );
-            final destTrackId = (c.id == clipId && changingTrack) ? targetTrackId : t.id;
-            shiftedByTrack.putIfAbsent(destTrackId, () => []).add(shifted);
+            final destTrackId = (c.id == clipId && changingTrack) ? resolvedTargetTrackId! : t.id;
+            if (duplicate) {
+              kept.add(c);
+              final newLinked = c.linkedClipId != null ? newIdByOldId[c.linkedClipId!] : null;
+              final newGroup = c.linkGroupId != null ? newGroupByOldGroup[c.linkGroupId!] : null;
+              shiftedByTrack.putIfAbsent(destTrackId, () => []).add(
+                    c.copyWith(
+                      id: newIdByOldId[c.id]!,
+                      startFrame: c.startFrame + delta,
+                      endFrame: c.endFrame + delta,
+                      linkedClipId: newLinked,
+                      linkGroupId: newGroup,
+                      clearLinkedClip: newLinked == null,
+                      clearLinkGroup: newGroup == null,
+                    ),
+                  );
+            } else {
+              final shifted = c.copyWith(
+                startFrame: c.startFrame + delta,
+                endFrame: c.endFrame + delta,
+              );
+              shiftedByTrack.putIfAbsent(destTrackId, () => []).add(shifted);
+            }
           } else {
             kept.add(c);
           }
@@ -1774,8 +2166,8 @@ class TimelineController extends ChangeNotifier {
       }).toList();
     }
 
-    var vTracks = shiftTracks(sequence.videoTracks);
-    var aTracks = shiftTracks(sequence.audioTracks);
+    vTracks = shiftTracks(vTracks);
+    aTracks = shiftTracks(aTracks);
 
     vTracks = vTracks.map((t) {
       if (t.locked) return t;
@@ -1794,6 +2186,12 @@ class TimelineController extends ChangeNotifier {
       }
       return updated;
     }).toList();
+
+    if (duplicate) {
+      _selectedClipIds
+        ..clear()
+        ..addAll(newIdByOldId.values);
+    }
 
     _replaceSequence(Sequence(
       name: sequence.name,
@@ -2066,6 +2464,7 @@ class TimelineController extends ChangeNotifier {
             inFrame: splitSrc,
             outFrame: orig.outFrame,
             volumeDb: orig.volumeDb,
+            audioStreamIndex: orig.audioStreamIndex,
             linkedClipId: rightLinked,
             linkGroupId: rightGroup,
             isMulticam: orig.isMulticam,
@@ -2747,6 +3146,7 @@ class TimelineController extends ChangeNotifier {
         inFrame: orig.inFrame,
         outFrame: orig.outFrame,
         volumeDb: orig.volumeDb,
+        audioStreamIndex: orig.audioStreamIndex,
         linkedClipId: remappedLinked,
         linkGroupId: remappedGroup,
         isMulticam: orig.isMulticam,
@@ -2872,6 +3272,7 @@ class TimelineController extends ChangeNotifier {
                 inFrame: splitRightSrc,
                 outFrame: c.outFrame,
                 volumeDb: c.volumeDb,
+                audioStreamIndex: c.audioStreamIndex,
                 linkedClipId: rightLinked,
                 linkGroupId: rightGroup,
                 isMulticam: c.isMulticam,
@@ -3439,6 +3840,7 @@ class TimelineController extends ChangeNotifier {
         inFrame: splitSrc,
         outFrame: orig.outFrame,
         volumeDb: orig.volumeDb,
+        audioStreamIndex: orig.audioStreamIndex,
         linkedClipId: rightLinkedId,
         isMulticam: orig.isMulticam,
         activeCameraTrackIndex: orig.activeCameraTrackIndex,

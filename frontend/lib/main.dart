@@ -291,13 +291,19 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
 
     for (final asset in _controller.project.assets) {
       if (!File(asset.filePath).existsSync()) continue;
-      final hasAudio = asset.type == MediaType.audio || (asset.channels ?? 0) > 0;
-      if (hasAudio && !_controller.waveforms.containsKey(asset.id)) {
-        try {
-          final wf = await _backend.extractWaveform(asset.filePath);
-          if (!mounted) return;
-          _controller.setWaveform(asset.id, wf);
-        } catch (_) {}
+      final streamCount = asset.effectiveAudioStreams;
+      for (var sIdx = 0; sIdx < streamCount; sIdx++) {
+        final wfKey = TimelineController.waveformKey(asset.id, sIdx);
+        if (!_controller.waveforms.containsKey(wfKey)) {
+          try {
+            final wf = await _backend.extractWaveform(
+              asset.filePath,
+              audioStreamIndex: sIdx,
+            );
+            if (!mounted) return;
+            _controller.setWaveform(asset.id, wf, audioStreamIndex: sIdx);
+          } catch (_) {}
+        }
       }
       if (asset.type == MediaType.video && !_controller.filmstrips.containsKey(asset.id)) {
         try {
@@ -425,8 +431,12 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
   Future<void> _startBackgroundProxy(
     MediaAsset asset,
     String filePath,
-    double durationSec,
-  ) async {
+    double durationSec, {
+    int height = 480,
+    String speedMode = 'balanced',
+    bool useGpu = true,
+    bool overwrite = false,
+  }) async {
     final jobId = _backend.generateProxyJobId();
     if (mounted) {
       setState(() {
@@ -437,6 +447,10 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
       final proxyPath = await _backend.generateProxy(
         filePath,
         _proxyDirPath,
+        height: height,
+        overwrite: overwrite,
+        speedMode: speedMode,
+        useGpu: useGpu,
         jobId: jobId,
         durationSec: durationSec,
         onProgress: (p) {
@@ -466,6 +480,120 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
         });
       }
     }
+  }
+
+  Future<void> _openGenerateProxyDialog(MediaAsset asset) async {
+    final fileName = asset.filePath.split(RegExp(r'[\\/]')).last;
+    var height = 480;
+    var speedMode = 'balanced';
+    var useGpu = true;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          backgroundColor: EditorTheme.bgPanel,
+          title: const Text('Gerar Proxy de Vídeo', style: TextStyle(fontSize: 15)),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  fileName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 12, color: EditorTheme.textSecondary),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<int>(
+                  initialValue: height,
+                  decoration: const InputDecoration(
+                    labelText: 'Qualidade do Proxy',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 360, child: Text('360p (Mais rápido e leve)')),
+                    DropdownMenuItem(value: 480, child: Text('480p (Padrão equilibrado)')),
+                    DropdownMenuItem(value: 720, child: Text('720p (Alta definição)')),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setDlgState(() => height = v);
+                  },
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  initialValue: speedMode,
+                  decoration: const InputDecoration(
+                    labelText: 'Velocidade de Processamento',
+                    border: OutlineInputBorder(),
+                    isDense: true,
+                  ),
+                  items: const [
+                    DropdownMenuItem(
+                      value: 'balanced',
+                      child: Text('Equilíbrio (~50% CPU)'),
+                    ),
+                    DropdownMenuItem(
+                      value: 'turbo',
+                      child: Text('Turbo (~75% CPU, sem travar o PC)'),
+                    ),
+                  ],
+                  onChanged: (v) {
+                    if (v != null) setDlgState(() => speedMode = v);
+                  },
+                ),
+                const SizedBox(height: 8),
+                CheckboxListTile(
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  value: useGpu,
+                  onChanged: (v) => setDlgState(() => useGpu = v ?? true),
+                  title: const Text(
+                    'Usar aceleração por GPU se disponível',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                  subtitle: const Text(
+                    'NVENC / QuickSync / AMF com fallback automático para CPU',
+                    style: TextStyle(fontSize: 10.5, color: EditorTheme.textMuted),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              icon: const Icon(Icons.speed, size: 15),
+              label: const Text('Gerar Proxy'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true) return;
+    final fps = TimecodeMath.effectiveFps(
+      _controller.sequence.timebase,
+      ntsc: _controller.sequence.ntsc,
+    );
+    final durationSec = asset.durationFrames / fps;
+    unawaited(
+      _startBackgroundProxy(
+        asset,
+        asset.filePath,
+        durationSec,
+        height: height,
+        speedMode: speedMode,
+        useGpu: useGpu,
+        overwrite: true,
+      ),
+    );
   }
 
   Future<void> _importMedia() async {
@@ -525,23 +653,46 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
             continue;
           }
 
-          WaveformPeaks? waveform;
-          if (asset.type == MediaType.audio || (asset.channels ?? 0) > 0) {
+          final streamCount = asset.effectiveAudioStreams;
+          final streamWaveforms = <int, WaveformPeaks>{};
+          if (streamCount > 0) {
             if (mounted) setState(() => _statusMessage = 'Extraindo áudio de $fileName...');
-            _updatePendingImport(item.id, statusText: 'Extraindo áudio...', progress: 0.70);
-            waveform = await _backend.extractWaveform(path);
+            for (var sIdx = 0; sIdx < streamCount; sIdx++) {
+              if (_cancelledImportIds.contains(item.id)) break;
+              _updatePendingImport(
+                item.id,
+                statusText: streamCount > 1
+                    ? 'Extraindo áudio (${sIdx + 1}/$streamCount)...'
+                    : 'Extraindo áudio...',
+                progress: 0.45 + (0.45 * (sIdx + 1) / streamCount),
+              );
+              streamWaveforms[sIdx] = await _backend.extractWaveform(
+                path,
+                audioStreamIndex: sIdx,
+              );
+            }
           }
           if (_cancelledImportIds.remove(item.id)) {
             continue;
           }
 
           _updatePendingImport(item.id, statusText: 'Adicionando...', progress: 1.0);
-          _controller.registerAsset(asset, waveform: waveform);
-          _controller.addAssetToTimeline(asset, startFrame: _controller.sequence.durationFrames);
+          _controller.registerAsset(asset);
+          for (final entry in streamWaveforms.entries) {
+            _controller.setWaveform(asset.id, entry.value, audioStreamIndex: entry.key);
+          }
 
           if (asset.type == MediaType.video) {
             final durationSec = asset.durationFrames / fps;
-            unawaited(_startBackgroundProxy(asset, path, durationSec));
+            _backend
+                .extractFilmstrip(
+                  path,
+                  _cacheDirPath,
+                  durationSec: durationSec,
+                )
+                .then((frames) {
+              if (mounted) _controller.setFilmstrip(asset.id, frames);
+            }).catchError((_) {});
           }
         } finally {
           _removePendingImport(item.id);
@@ -753,6 +904,7 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
         final clips = await _backend.detectSilence(
           filePath: selectedAsset.filePath,
           assetId: selectedAsset.id,
+          audioStreamIndex: selectedClip.audioStreamIndex,
           thresholdDb: settings.thresholdDb,
           minSilenceMs: settings.minSilenceMs,
           paddingBeforeMs: settings.paddingBeforeMs,
@@ -976,6 +1128,14 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
           startFrame: _controller.playheadFrame,
           inFrame: inFrame,
           outFrame: outFrame,
+        ),
+        onInsertWithMode: (inFrame, outFrame, mode) =>
+            _controller.addAssetRangeToTimeline(
+          asset,
+          startFrame: _controller.playheadFrame,
+          inFrame: inFrame,
+          outFrame: outFrame,
+          mode: mode,
         ),
       ),
     );
@@ -1838,6 +1998,7 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
           onCancelImport: _cancelPendingImport,
           proxyProgressByAssetId: _activeProxyByAssetId.map((k, v) => MapEntry(k, v.progress)),
           onCancelAssetProxy: _cancelAssetProxy,
+          onGenerateProxy: _openGenerateProxyDialog,
           onAddAssetToTimeline: (asset) => _controller.addAssetToTimeline(
             asset,
             startFrame: _controller.playheadFrame,
@@ -1963,6 +2124,7 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
           onCancelImport: _cancelPendingImport,
           proxyProgressByAssetId: _activeProxyByAssetId.map((k, v) => MapEntry(k, v.progress)),
           onCancelAssetProxy: _cancelAssetProxy,
+          onGenerateProxy: _openGenerateProxyDialog,
           onAddAssetToTimeline: (asset) => _controller.addAssetToTimeline(
             asset,
             startFrame: _controller.playheadFrame,
@@ -2217,6 +2379,7 @@ class _EditorWorkspacePageState extends State<EditorWorkspacePage> {
           onCancelImport: _cancelPendingImport,
           proxyProgressByAssetId: _activeProxyByAssetId.map((k, v) => MapEntry(k, v.progress)),
           onCancelAssetProxy: _cancelAssetProxy,
+          onGenerateProxy: _openGenerateProxyDialog,
           onAddAssetToTimeline: (asset) => _controller.addAssetToTimeline(
             asset,
             startFrame: _controller.playheadFrame,

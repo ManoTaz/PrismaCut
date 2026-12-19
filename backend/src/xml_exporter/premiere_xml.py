@@ -199,7 +199,7 @@ def _add_clipitem(
     if mediatype == "audio":
         st = ET.SubElement(clipitem, "sourcetrack")
         ET.SubElement(st, "mediatype").text = "audio"
-        ET.SubElement(st, "trackindex").text = "1"
+        ET.SubElement(st, "trackindex").text = str(max(0, clip.audio_stream_index) + 1)
 
         if track.muted:
             _add_audio_levels_filter(clipitem, 0.0)

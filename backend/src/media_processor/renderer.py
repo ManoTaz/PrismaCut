@@ -127,6 +127,7 @@ class _FlatAudioItem:
     end_frame: int
     in_frame: int
     volume_db: float
+    audio_stream_index: int = 0
 
 
 def _even_dim(value: int) -> int:
@@ -363,6 +364,7 @@ def _flatten_composition_audio(
                         end_frame=mapped_end,
                         in_frame=mapped_in,
                         volume_db=combined_db,
+                        audio_stream_index=clip.audio_stream_index,
                     )
                 )
 
@@ -496,6 +498,7 @@ def _flatten_timeline(
                         end_frame=ov_end,
                         in_frame=clip_in,
                         volume_db=combined_db,
+                        audio_stream_index=clip.audio_stream_index,
                     )
                 )
 
@@ -752,7 +755,8 @@ def _build_pass_args(
             a_chain.append(f"adelay={delay_samples}S:all=1")
 
         ac_label = f"ac{audio_clip_idx}"
-        filter_parts.append(f"[{input_idx}:a]{','.join(a_chain)}[{ac_label}]")
+        a_stream_idx = max(0, a_item.audio_stream_index)
+        filter_parts.append(f"[{input_idx}:a:{a_stream_idx}]{','.join(a_chain)}[{ac_label}]")
         audio_labels.append(f"[{ac_label}]")
         audio_clip_idx += 1
         input_idx += 1

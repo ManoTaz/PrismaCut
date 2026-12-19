@@ -114,6 +114,9 @@ class BackendService {
     String filePath,
     String outputDir, {
     int height = 480,
+    bool overwrite = false,
+    String speedMode = 'balanced',
+    bool useGpu = true,
     String? jobId,
     double? durationSec,
     ValueChanged<double>? onProgress,
@@ -140,6 +143,9 @@ class BackendService {
           'file_path': filePath,
           'output_dir': outputDir,
           'height': height,
+          'overwrite': overwrite,
+          'speed_mode': speedMode,
+          'use_gpu': useGpu,
           'job_id': resolvedJobId,
           if (durationSec != null && durationSec > 0) 'duration_sec': durationSec,
         },
@@ -188,13 +194,18 @@ class BackendService {
     ];
   }
 
-  Future<WaveformPeaks> extractWaveform(String filePath, {int samplesPerBin = 256}) async {
+  Future<WaveformPeaks> extractWaveform(
+    String filePath, {
+    int samplesPerBin = 256,
+    int audioStreamIndex = 0,
+  }) async {
     await ensureStarted();
     final res = await _client!.call(
       'audio.waveform',
       {
         'file_path': filePath,
         'samples_per_bin': samplesPerBin,
+        'audio_stream_index': audioStreamIndex,
       },
       const Duration(minutes: 15),
     );
@@ -204,6 +215,7 @@ class BackendService {
   Future<List<Clip>> detectSilence({
     required String filePath,
     required String assetId,
+    int audioStreamIndex = 0,
     double thresholdDb = -40.0,
     int minSilenceMs = 500,
     int paddingBeforeMs = 100,
@@ -219,6 +231,7 @@ class BackendService {
     final res = await _client!.call('audio.detect_silence', {
       'file_path': filePath,
       'asset_id': assetId,
+      'audio_stream_index': audioStreamIndex,
       'threshold_db': thresholdDb,
       'min_silence_ms': minSilenceMs,
       'padding_before_ms': paddingBeforeMs,

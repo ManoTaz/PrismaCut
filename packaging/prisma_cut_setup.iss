@@ -3,8 +3,8 @@
 [Setup]
 AppId={{8F4B2C9A-1D3E-4A7B-9C2F-6E5D1A8B3C4E}
 AppName=Prisma Cut
-AppVersion=1.0.0
-AppVerName=Prisma Cut 1.0.0
+AppVersion=1.0.2
+AppVerName=Prisma Cut 1.0.2
 AppPublisher=Prisma Cut
 DefaultDirName={autopf}\Prisma Cut
 DefaultGroupName=Prisma Cut
@@ -12,7 +12,7 @@ AllowNoIcons=yes
 SetupIconFile=..\frontend\windows\runner\resources\app_icon.ico
 UninstallDisplayIcon={app}\PrismaCut.exe
 OutputDir=..\dist
-OutputBaseFilename=PrismaCut-Setup-1.0.0-win64
+OutputBaseFilename=PrismaCut-Setup-1.0.2-win64
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
